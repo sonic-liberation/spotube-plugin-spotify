@@ -189,7 +189,7 @@ class SpotifyTrackPlaybackClientTest {
         assertEquals(
             listOf(
                 "before_track_load", "started_playing", "played_threshold_reached", "track_data_finalized",
-                "before_track_load", "started_playing", "pause",
+                "before_track_load", "started_playing",
             ),
             updates.map { body(it)["debug_source"]!!.jsonPrimitive.content },
         )
@@ -223,8 +223,8 @@ class SpotifyTrackPlaybackClientTest {
         assertEquals(1, transport.connectCount)
         assertEquals(1, registrations().size)
         assertEquals(2, playCommands().size)
-        assertEquals(14, stateUpdates().size)
-        assertEquals("sm-2-0", stateRef(stateUpdates()[7])["state_machine_id"]!!.jsonPrimitive.content)
+        assertEquals(12, stateUpdates().size)
+        assertEquals("sm-2-0", stateRef(stateUpdates()[6])["state_machine_id"]!!.jsonPrimitive.content)
         assertTrue(requests.none { it.method == HttpMethod.Delete })
 
         client.close()

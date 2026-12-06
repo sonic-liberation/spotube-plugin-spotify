@@ -304,20 +304,19 @@ class SpotifyTrackPlaybackClient(
             // Spotify counts the play from it; a plain `progress` update only moves the resume point.
             sendState(currentStateId, currentDurationMs, "played_threshold_reached", paused = false, speed = 1.0, positionMs = positionMs, previousPositionMs = positionMs)
             sendState(
-                currentStateId, currentDurationMs, "track_data_finalized", paused = true, speed = 0.0,
+                currentStateId, currentDurationMs, "track_data_finalized", paused = false, speed = 1.0,
                 positionMs = positionMs, previousPositionMs = positionMs,
                 playbackStats = playbackStats(positionMs, currentDurationMs),
             )
         }
 
         if (nextStateId != null) {
-            // Moving to the next state is what finalises the previous track for Spotify.
+            // Moving to the next state is what finalises the previous track for Spotify. The
+            // device is left playing that state so the account doesn't show it as paused.
             sendState(nextStateId, nextDurationMs, "before_track_load", paused = false, speed = 0.0, positionMs = 0, previousPositionMs = positionMs)
             sendState(nextStateId, nextDurationMs, "started_playing", paused = false, speed = 1.0, positionMs = 1_000, previousPositionMs = 1_000)
-            sendState(nextStateId, nextDurationMs, "pause", paused = true, speed = 0.0, positionMs = 2_000, previousPositionMs = 2_000)
-        } else {
-            sendState(currentStateId, currentDurationMs, "pause", paused = true, speed = 0.0, positionMs = positionMs, previousPositionMs = positionMs)
         }
+        // Without a next state the finalisation above leaves the current track playing.
     }
 
     // --- dealer frames ------------------------------------------------------------
