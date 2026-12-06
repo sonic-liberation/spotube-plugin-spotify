@@ -196,9 +196,63 @@ class SpotifyTrackPlaybackClient(
         session = null
         active.closed = true
         active.keepAliveJob?.cancel()
+        active.pauseJob?.cancel()
         active.pumpJob.cancel()
         active.frames.close()
         runCatching { active.webSocket.release() }
+    }
+
+    /**
+     * Pauses the device once the reported playback would plausibly reach the end of the track,
+     * so it stops looking like an active player and the queue doesn't run away.
+     */
+    private fun scheduleAutoPause(session: PlaybackSession) {
+        session.pauseJob?.cancel()
+        val duration = session.lastDurationMs ?: 0L
+        val position = session.lastPositionMs ?: 0L
+        val remaining = if (duration > 0) (duration - position) else AUTO_PAUSE_FALLBACK_MS
+        val delayMs = remaining.coerceIn(MIN_PLAYING_WINDOW_MS, MAX_PLAYING_WINDOW_MS)
+
+        session.pauseJob = scope.launch {
+            delay(delayMs)
+            mutex.withLock {
+                runCatching { pauseSession(session) }
+            }
+        }
+    }
+
+    private suspend fun pauseSession(session: PlaybackSession) {
+        val stateMachineId = session.lastStateMachineId ?: return
+        val stateId = session.lastStateId ?: return
+        val positionMs = session.lastPositionMs ?: 0L
+        val durationMs = session.lastDurationMs ?: 0L
+
+        val response = sendJson(
+            method = HttpMethod.Put,
+            url = "https://${session.hosts.spclient}/track-playback/v1/devices/${session.deviceId}/state",
+            headers = session.headers,
+            body = buildJsonObject {
+                put("seq_num", session.sequenceNumber++)
+                putJsonObject("state_ref") {
+                    put("state_machine_id", stateMachineId)
+                    put("state_id", stateId)
+                    put("paused", true)
+                }
+                putJsonObject("sub_state") {
+                    put("playback_speed", 0)
+                    put("position", positionMs)
+                    if (durationMs > 0) put("duration", durationMs)
+                    put("media_type", "AUDIO")
+                    put("bitrate", DEFAULT_BITRATE)
+                    put("audio_quality", "HIGH")
+                    put("format", DEFAULT_AUDIO_FORMAT)
+                    put("is_video_on", false)
+                }
+                put("previous_position", positionMs)
+                put("debug_source", "pause")
+            },
+        ).jsonBody()
+        response.obj("state_machine")?.string("state_machine_id")?.let { session.lastStateMachineId = it }
     }
 
     private suspend fun keepAlive(session: PlaybackSession) {
@@ -311,12 +365,19 @@ class SpotifyTrackPlaybackClient(
         }
 
         if (nextStateId != null) {
-            // Moving to the next state is what finalises the previous track for Spotify. The
-            // device is left playing that state so the account doesn't show it as paused.
+            // Moving to the next state is what finalises the previous track for Spotify.
             sendState(nextStateId, nextDurationMs, "before_track_load", paused = false, speed = 0.0, positionMs = 0, previousPositionMs = positionMs)
             sendState(nextStateId, nextDurationMs, "started_playing", paused = false, speed = 1.0, positionMs = 1_000, previousPositionMs = 1_000)
         }
-        // Without a next state the finalisation above leaves the current track playing.
+
+        // Leave the device playing, but only for as long as the track would still be running.
+        // A device that stays "playing" forever becomes an active Connect player: Spotify starts
+        // advancing its queue on its own and later updates target a stale state machine.
+        session.lastStateMachineId = stateMachineId
+        session.lastStateId = nextStateId ?: currentStateId
+        session.lastDurationMs = nextDurationMs ?: currentDurationMs
+        session.lastPositionMs = if (nextStateId != null) 1_000 else positionMs
+        scheduleAutoPause(session)
     }
 
     // --- dealer frames ------------------------------------------------------------
@@ -632,6 +693,11 @@ class SpotifyTrackPlaybackClient(
         val license: String,
     ) {
         var keepAliveJob: Job? = null
+        var pauseJob: Job? = null
+        var lastStateMachineId: String? = null
+        var lastStateId: String? = null
+        var lastDurationMs: Long? = null
+        var lastPositionMs: Long? = null
         var closed: Boolean = false
     }
 
@@ -662,6 +728,9 @@ class SpotifyTrackPlaybackClient(
         const val MAX_SCROBBLE_THRESHOLD_MS = 4 * 60 * 1000L
 
         const val KEEPALIVE_INTERVAL_MS = 30_000L
+        const val MIN_PLAYING_WINDOW_MS = 15_000L
+        const val MAX_PLAYING_WINDOW_MS = 10 * 60 * 1000L
+        const val AUTO_PAUSE_FALLBACK_MS = 45_000L
         const val PING_FRAME = """{"type":"ping"}"""
 
         // Values observed from the current web player; Spotify accepts them for track-playback.
