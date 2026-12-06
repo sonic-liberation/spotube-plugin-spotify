@@ -34,6 +34,8 @@ import org.spotube.plugin_interfaces.host_apis.PersistedStorageAPI
 import org.spotube.plugin_interfaces.host_apis.PersistedStorageAPI_SERVICE_NAME
 import org.spotube.plugin_interfaces.host_apis.SystemInformationAPI
 import org.spotube.plugin_interfaces.host_apis.SystemInformationAPI_SERVICE_NAME
+import org.spotube.plugin_interfaces.host_apis.WebSocketAPI
+import org.spotube.plugin_interfaces.host_apis.WebSocketAPI_SERVICE_NAME
 import org.spotube.plugin_interfaces.host_apis.WebViewAPI
 import org.spotube.plugin_interfaces.host_apis.WebViewAPI_SERVICE_NAME
 import org.spotube.plugin_interfaces.plugin_apis.core.CoreAPI
@@ -52,8 +54,14 @@ import org.spotube.plugin_interfaces.plugin_apis.metadata.track.MetadataTrackAPI
 import org.spotube.plugin_interfaces.plugin_apis.metadata.track.MetadataTrackAPI_SERVICE_NAME
 import org.spotube.plugin_interfaces.plugin_apis.metadata.user.MetadataUserAPI
 import org.spotube.plugin_interfaces.plugin_apis.metadata.user.MetadataUserAPI_SERVICE_NAME
+import org.spotube.plugin_interfaces.plugin_apis.scrobble.ScrobbleAPI
+import org.spotube.plugin_interfaces.plugin_apis.scrobble.ScrobbleAPI_SERVICE_NAME
+import io.github.sonic_liberation.spotify_gql_client.gql.SpotifyGQLBaseClient
 import io.github.sonic_liberation.spotify_gql_client.gql.SpotifyGQLClient
 import io.github.sonic_liberation.spotube_plugin_spotify.core.RealCoreAPI
+import io.github.sonic_liberation.spotube_plugin_spotify.plugin_apis.scrobble.HostWebSocketTransport
+import io.github.sonic_liberation.spotube_plugin_spotify.plugin_apis.scrobble.RealScrobbleAPI
+import io.github.sonic_liberation.spotube_plugin_spotify.plugin_apis.scrobble.SpotifyTrackPlaybackClient
 import io.github.sonic_liberation.spotube_plugin_spotify.services.TOTP
 
 private val zipline by lazy { Zipline.get() }
@@ -67,6 +75,7 @@ fun main() {
         val storage = zipline.take<PersistedStorageAPI>(PersistedStorageAPI_SERVICE_NAME)
         val crypto = zipline.take<CryptoAPI>(CryptoAPI_SERVICE_NAME)
         val systemInfo = zipline.take<SystemInformationAPI>(SystemInformationAPI_SERVICE_NAME)
+        val webSocket = zipline.take<WebSocketAPI>(WebSocketAPI_SERVICE_NAME)
 
         val totpGenerator = TOTP(crypto)
 
@@ -108,6 +117,18 @@ fun main() {
         zipline.bind<MetadataUserAPI>(
             MetadataUserAPI_SERVICE_NAME,
             RealMetadataUserAPI(spotifyGQLClient)
+        )
+
+        zipline.bind<ScrobbleAPI>(
+            ScrobbleAPI_SERVICE_NAME,
+            RealScrobbleAPI(
+                SpotifyTrackPlaybackClient(
+                    httpClient = httpClient,
+                    storage = storage,
+                    webSocketTransport = HostWebSocketTransport(webSocket),
+                    accessTokenProvider = { SpotifyGQLBaseClient.credentials?.accessToken },
+                )
+            )
         )
     }
 }
