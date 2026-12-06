@@ -35,16 +35,16 @@ plugins {
 
 spotubePlugin {
     name = "Spotify"
-    version = "1.1.0"
-    apiVersion = "0.1.0"
-    description = "Spotify plugin for Spotube metadata fetching"
+    version = "1.2.0"
+    apiVersion = "0.2.0"
+    description = "Spotify metadata and scrobbling plugin for Spotube"
     author = "Sonic Liberation"
     capabilities = listOf(
         PluginCapability.NETWORK_REQUESTS,
         PluginCapability.PERSISTENT_STORAGE,
         PluginCapability.WEBVIEW
     )
-    abilities = listOf(PluginAbility.METADATA)
+    abilities = listOf(PluginAbility.METADATA, PluginAbility.SCROBBLE)
     // getCookies("https://spotify.com") after login on accounts.spotify.com
     cookieDomains = listOf("spotify.com")
     license = "AGPL-3.0-or-later"

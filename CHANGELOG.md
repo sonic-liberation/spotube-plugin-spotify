@@ -1,5 +1,19 @@
 # Changelog
 
+## 1.2.0
+
+### Highlights
+- **Spotify scrobbling.** Plays are reported through the web player's track-playback protocol, so they count towards Recently Played and listening stats. Requires Spotube with plugin API 0.2.0 and `plugin_interfaces` 0.2.1 (which adds the WebSocket host API).
+
+### Features
+- Bind `ScrobbleAPI` and report `before_track_load`, `started_playing`, `played_threshold_reached` and `track_data_finalized` for every scrobble.
+- Register a persistent playback device with dealer keep-alives. The device name is a random word jumble generated once per install, and the device stays connected until the app closes.
+- Declare the `scrobble` plugin ability and target plugin API 0.2.0.
+- Align the Kotlin, Zipline, coroutines and serialization versions with the host.
+
+### Chore
+- Bump plugin version to 1.2.0.
+
 ## 1.1.0
 
 ### Highlights
