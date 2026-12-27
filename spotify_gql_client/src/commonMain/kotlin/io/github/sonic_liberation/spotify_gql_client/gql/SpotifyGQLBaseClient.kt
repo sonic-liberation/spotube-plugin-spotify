@@ -64,6 +64,8 @@ abstract class SpotifyGQLBaseClient(protected val client: HttpClientAPI) {
                     subclass(LibraryPseudoPlaylistResponseWrapper::class)
                     subclass(BrowseSectionContainerWrapper::class)
                     subclass(BrowseXlinkResponseWrapper::class)
+                    subclass(ListResponseWrapper::class)
+                    subclass(EntityResponseWrapper::class)
                     subclass(UnknownTypeResponseWrapper::class)
                 }
                 polymorphic(ContentItem::class) {
@@ -80,6 +82,8 @@ abstract class SpotifyGQLBaseClient(protected val client: HttpClientAPI) {
                     subclass(HomeResponsePayload::class)
                     subclass(HomeSectionCollection::class)
                     subclass(HomeSection::class)
+                    subclass(HomeListData::class)
+                    subclass(HomeEntity::class)
                     subclass(LibraryPage::class)
                     subclass(UserLibraryTrackPage::class)
                     subclass(UserLibraryTrackResponse::class)
@@ -96,7 +100,10 @@ abstract class SpotifyGQLBaseClient(protected val client: HttpClientAPI) {
                 }
                 polymorphic(HomeSectionDataUnion::class) {
                     subclass(HomeGenericSectionData::class)
+                    subclass(HomeShortsSectionData::class)
                     subclass(HomeRecentlyPlayedSectionData::class)
+                    subclass(HomeFeedBaselineSectionData::class)
+                    subclass(HomePromotionSectionData::class)
                     subclass(HomeRecsItemData::class)
                     defaultDeserializer { HomeUnsupportedSectionData.serializer() }
                 }
@@ -106,6 +113,7 @@ abstract class SpotifyGQLBaseClient(protected val client: HttpClientAPI) {
                     subclass(BrowseRelatedSectionData::class)
                     subclass(BrowseShortsSectionData::class)
                     subclass(BrowseUnsupportedSectionData::class)
+                    defaultDeserializer { BrowseUnsupportedSectionData.serializer() }
                 }
             }
         }
@@ -130,14 +138,16 @@ abstract class SpotifyGQLBaseClient(protected val client: HttpClientAPI) {
                     "LibraryPseudoPlaylistResponseWrapper" -> json.decodeFromJsonElement(LibraryPseudoPlaylistResponseWrapper.serializer(), element)
                     "BrowseSectionContainerWrapper" -> json.decodeFromJsonElement(BrowseSectionContainerWrapper.serializer(), element)
                     "BrowseXlinkResponseWrapper" -> json.decodeFromJsonElement(BrowseXlinkResponseWrapper.serializer(), element)
+                    "ListResponseWrapper" -> json.decodeFromJsonElement(ListResponseWrapper.serializer(), element)
+                    "EntityResponseWrapper" -> json.decodeFromJsonElement(EntityResponseWrapper.serializer(), element)
                     else -> {
-                        println("Unknown ResponseWrapper type: $typename, treating as UnknownTypeResponseWrapper")
-                        UnknownTypeResponseWrapper(__typename = typename ?: "UnknownType")
+                        println("Unknown ResponseWrapper type: $typename, keeping raw JSON")
+                        UnknownTypeResponseWrapper(__typename = typename ?: "UnknownType", raw = element as? JsonObject)
                     }
                 }
             } catch (e: Exception) {
                 println("Failed to deserialize ResponseWrapper type: $typename, error: ${e.message}")
-                UnknownTypeResponseWrapper(__typename = typename ?: "UnknownType")
+                UnknownTypeResponseWrapper(__typename = typename ?: "UnknownType", raw = element as? JsonObject)
             }
         }
 
@@ -152,6 +162,8 @@ abstract class SpotifyGQLBaseClient(protected val client: HttpClientAPI) {
                 is LibraryPseudoPlaylistResponseWrapper -> encoder.encodeSerializableValue(LibraryPseudoPlaylistResponseWrapper.serializer(), value)
                 is BrowseSectionContainerWrapper -> encoder.encodeSerializableValue(BrowseSectionContainerWrapper.serializer(), value)
                 is BrowseXlinkResponseWrapper -> encoder.encodeSerializableValue(BrowseXlinkResponseWrapper.serializer(), value)
+                is ListResponseWrapper -> encoder.encodeSerializableValue(ListResponseWrapper.serializer(), value)
+                is EntityResponseWrapper -> encoder.encodeSerializableValue(EntityResponseWrapper.serializer(), value)
                 is UnknownTypeResponseWrapper -> encoder.encodeSerializableValue(UnknownTypeResponseWrapper.serializer(), value)
             }
         }

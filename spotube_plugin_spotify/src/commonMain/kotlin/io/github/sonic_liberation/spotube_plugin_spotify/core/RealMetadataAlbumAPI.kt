@@ -59,7 +59,14 @@ class RealMetadataAlbumAPI(val spotifyGQLClient: SpotifyGQLClient) : MetadataAlb
 
         val album = response.data.albumUnion
         val tracksV2 = album.tracksV2 ?: return PaginationResult(emptyList(), 0, null)
-        val items = tracksV2.items.mapNotNull { it.track?.toMetadataTrack(album) }
+        val items = tracksV2.items.mapIndexedNotNull { index, item ->
+            val track = item.track ?: return@mapIndexedNotNull null
+            val mapped = track.toMetadataTrack(album)
+            // Discography/album payloads occasionally leave trackNumber null (singles, bonus
+            // tracks). Keep real track numbers, otherwise use the 1-based position on this page
+            // so the "counting numbers" column (and download tags) never show 0.
+            mapped.copy(trackNumber = mapped.trackNumber?.takeIf { it > 0 } ?: (paging.offset + index + 1))
+        }
         val totalCount = tracksV2.totalCount
 
         return PaginationResult(
@@ -181,7 +188,7 @@ class RealMetadataAlbumAPI(val spotifyGQLClient: SpotifyGQLClient) : MetadataAlb
             id = uri.removePrefix("spotify:track:"),
             title = name,
             durationMs = duration?.totalMilliseconds ?: 0L,
-            trackNumber = trackNumber ?: 0,
+            trackNumber = trackNumber,
             discNumber = discNumber ?: 0,
             artists = artists?.items?.map { artist ->
                 MetadataArtist.Basic(

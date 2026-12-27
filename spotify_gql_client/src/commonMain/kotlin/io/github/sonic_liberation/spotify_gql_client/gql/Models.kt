@@ -218,7 +218,41 @@ data class TopTrackArtist(
 @Serializable
 data class DiscographySection(
     val totalCount: Int = 0,
+    // getArtist wraps each entry in `releases: { items: [ReleaseItem] }` (the same shape as
+    // discographyAll), while some payloads put the ReleaseItem fields directly on the entry.
+    val items: List<DiscographyReleaseGroup> = emptyList(),
 )
+
+@Serializable
+data class DiscographyReleaseGroup(
+    val releases: ReleasePage? = null,
+    // Flat fallback: the release fields directly on the group entry.
+    val id: String? = null,
+    val name: String? = null,
+    val uri: String? = null,
+    val type: String? = null,
+    val coverArt: CoverArt? = null,
+    val date: AlbumDate? = null,
+    val tracks: TrackCount? = null,
+    val artists: ArtistList? = null,
+) {
+    /** The release this group describes, whether wrapped in `releases` or flat. */
+    fun asReleaseItem(): ReleaseItem? {
+        if (uri != null || id != null || name != null) {
+            return ReleaseItem(
+                id = id,
+                name = name,
+                uri = uri,
+                type = type,
+                date = date,
+                coverArt = coverArt,
+                tracks = tracks,
+                artists = artists,
+            )
+        }
+        return null
+    }
+}
 
 @Serializable
 data class DiscographyPage(
@@ -251,6 +285,9 @@ data class ReleaseItem(
     val copyright: CopyrightList? = null,
     val label: String? = null,
     val artists: ArtistList? = null,
+    // Discography groups wrap their releases in `releases: { items: [ReleaseItem] }`; the plain
+    // discographyAll shape has the release fields directly on the item.
+    val releases: ReleasePage? = null,
 )
 
 @Serializable
@@ -657,7 +694,89 @@ data class UnknownTypeContent(
 @SerialName("UnknownType")
 data class UnknownTypeResponseWrapper(
     override val __typename: String = "UnknownType",
+    // Keep the original JSON for wrappers we don't have a model for (or whose typed decode
+    // failed) so callers can still recover playlists/albums/artists/tracks from them instead of
+    // silently dropping the item.
+    val raw: JsonObject? = null,
 ) : ResponseWrapper
+
+@Serializable
+@SerialName("ListResponseWrapper")
+data class ListResponseWrapper(
+    override val __typename: String = "ListResponseWrapper",
+    val data: HomeListData? = null,
+) : ResponseWrapper
+
+@Serializable
+@SerialName("List")
+data class HomeListData(
+    override val __typename: String = "List",
+    val uri: String? = null,
+    val items: HomeListItems? = null,
+) : ContentItem
+
+@Serializable
+data class HomeListItems(
+    val items: List<HomeListEntry> = emptyList(),
+    val totalCount: Int = 0,
+)
+
+@Serializable
+data class HomeListEntry(
+    val uid: String? = null,
+    val formatListAttributes: List<Attribute> = emptyList(),
+    val entity: EntityResponseWrapper? = null,
+)
+
+@Serializable
+@SerialName("EntityResponseWrapper")
+data class EntityResponseWrapper(
+    override val __typename: String = "EntityResponseWrapper",
+    @SerialName("_uri") val wrapperUri: String? = null,
+    val data: HomeEntity? = null,
+) : ResponseWrapper
+
+@Serializable
+@SerialName("Entity")
+data class HomeEntity(
+    override val __typename: String = "Entity",
+    val uri: String? = null,
+    val identityTrait: IdentityTrait? = null,
+    val visualIdentityTrait: VisualIdentityTrait? = null,
+    val entityTypeTrait: EntityTypeTrait? = null,
+    val typedEntity: JsonObject? = null,
+) : ContentItem
+
+@Serializable
+data class IdentityTrait(
+    val __typename: String = "IdentityTrait",
+    val uri: String? = null,
+    val name: String? = null,
+    val description: String? = null,
+    val type: String? = null,
+)
+
+@Serializable
+data class EntityTypeTrait(
+    val __typename: String = "EntityTypeTrait",
+    val type: String? = null,
+)
+
+@Serializable
+data class VisualIdentityTrait(
+    val __typename: String = "VisualIdentityTrait",
+    val squareCoverImage: SquareCoverImage? = null,
+)
+
+@Serializable
+data class SquareCoverImage(
+    val image: ImageDataWrapper? = null,
+)
+
+@Serializable
+data class ImageDataWrapper(
+    val data: ImageV2? = null,
+)
 
 @Serializable
 @SerialName("BrowseSectionContainerWrapper")
@@ -753,42 +872,48 @@ data class BrowseSectionItem(
 @Serializable
 sealed interface BrowseSectionDataUnion {
     val __typename: String
+    val title: Label?
+    val subtitle: Label?
 }
 
 @Serializable
 @SerialName("BrowseGenericSectionData")
 data class BrowseGenericSectionData(
     override val __typename: String = "BrowseGenericSectionData",
-    val title: Label? = null,
-    val subtitle: Label? = null,
+    override val title: Label? = null,
+    override val subtitle: Label? = null,
 ) : BrowseSectionDataUnion
 
 @Serializable
 @SerialName("BrowseGridSectionData")
 data class BrowseGridSectionData(
     override val __typename: String = "BrowseGridSectionData",
-    val title: Label? = null,
-    val subtitle: Label? = null,
+    override val title: Label? = null,
+    override val subtitle: Label? = null,
 ) : BrowseSectionDataUnion
 
 @Serializable
 @SerialName("BrowseRelatedSectionData")
 data class BrowseRelatedSectionData(
     override val __typename: String = "BrowseRelatedSectionData",
-    val title: Label? = null,
-    val subtitle: Label? = null,
+    override val title: Label? = null,
+    override val subtitle: Label? = null,
 ) : BrowseSectionDataUnion
 
 @Serializable
 @SerialName("BrowseShortsSectionData")
 data class BrowseShortsSectionData(
     override val __typename: String = "BrowseShortsSectionData",
+    override val title: Label? = null,
+    override val subtitle: Label? = null,
 ) : BrowseSectionDataUnion
 
 @Serializable
 @SerialName("BrowseUnsupportedSectionData")
 data class BrowseUnsupportedSectionData(
     override val __typename: String = "BrowseUnsupportedSectionData",
+    override val title: Label? = null,
+    override val subtitle: Label? = null,
 ) : BrowseSectionDataUnion
 
 // ─── Home / Browse ───────────────────────────────────────────────────────────
@@ -830,14 +955,16 @@ data class HomeSectionItem(
 @Serializable
 sealed interface HomeSectionDataUnion {
     val __typename: String
+    val title: Label?
+    val subtitle: Label?
 }
 
 @Serializable
 @SerialName("HomeGenericSectionData")
 data class HomeGenericSectionData(
     override val __typename: String = "HomeGenericSectionData",
-    val title: Label? = null,
-    val subtitle: Label? = null,
+    override val title: Label? = null,
+    override val subtitle: Label? = null,
     val headerEntity: UnknownTypeContent? = null,
 ) : HomeSectionDataUnion
 
@@ -845,15 +972,34 @@ data class HomeGenericSectionData(
 @SerialName("HomeShortsSectionData")
 data class HomeShortsSectionData(
     override val __typename: String = "HomeShortsSectionData",
+    override val title: Label? = null,
+    override val subtitle: Label? = null,
 ) : HomeSectionDataUnion
 
 @Serializable
 @SerialName("HomeRecentlyPlayedSectionData")
 data class HomeRecentlyPlayedSectionData(
     override val __typename: String = "HomeRecentlyPlayedSectionData",
-    val title: Label? = null,
-    val subtitle: Label? = null,
+    override val title: Label? = null,
+    override val subtitle: Label? = null,
     val headerEntity: UnknownTypeContent? = null,
+) : HomeSectionDataUnion
+
+@Serializable
+@SerialName("HomeFeedBaselineSectionData")
+data class HomeFeedBaselineSectionData(
+    override val __typename: String = "HomeFeedBaselineSectionData",
+    override val title: Label? = null,
+    override val subtitle: Label? = null,
+    val iconName: String? = null,
+) : HomeSectionDataUnion
+
+@Serializable
+@SerialName("HomePromotionSectionData")
+data class HomePromotionSectionData(
+    override val __typename: String = "HomePromotionSectionData",
+    override val title: Label? = null,
+    override val subtitle: Label? = null,
 ) : HomeSectionDataUnion
 
 @Serializable
@@ -881,11 +1027,15 @@ data class SectionItemContent(
 @SerialName("HomeUnsupportedSectionData")
 data class HomeUnsupportedSectionData(
     override val __typename: String = "HomeUnsupportedSectionData",
+    override val title: Label? = null,
+    override val subtitle: Label? = null,
 ) : HomeSectionDataUnion
 
 @Serializable
 data class HomeRecsItemData(
     override val __typename: String = "HomeRecsItemData",
+    override val title: Label? = null,
+    override val subtitle: Label? = null,
 ) : HomeSectionDataUnion
 
 @Serializable

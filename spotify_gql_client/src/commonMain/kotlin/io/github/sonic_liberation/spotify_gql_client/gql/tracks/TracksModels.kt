@@ -152,6 +152,7 @@ data class TrackUnion(
     val playcount: String? = null,
     val albumOfTrack: AlbumOfTrackUnion,
     val firstArtist: FirstArtistList? = null,
+    val artists: FirstArtistList? = null,
 )
 
 @Serializable
@@ -186,6 +187,8 @@ data class FirstArtistProfile(
     val name: String? = null,
 )
 
+
+
 @Serializable
 data class AlbumOfTrackUnion(
     val id: String,
@@ -195,6 +198,7 @@ data class AlbumOfTrackUnion(
     val date: AlbumDate? = null,
     val coverArt: AlbumCoverArt? = null,
     val tracks: AlbumTracks? = null,
+    val artists: FirstArtistList? = null,
 )
 
 @Serializable

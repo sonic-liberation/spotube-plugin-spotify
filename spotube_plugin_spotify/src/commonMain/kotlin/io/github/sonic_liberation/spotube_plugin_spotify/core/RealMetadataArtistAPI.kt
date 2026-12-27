@@ -38,21 +38,38 @@ import io.github.sonic_liberation.spotify_gql_client.gql.TopTrack
 import io.github.sonic_liberation.spotify_gql_client.gql.artist.ArtistResponse
 
 class RealMetadataArtistAPI(val spotifyGQLClient: SpotifyGQLClient) : MetadataArtistAPI {
+    // Small per-instance caches so a profile screen (overview, play, download, add-to-queue)
+    // doesn't hit the artist + album endpoints repeatedly for the same data.
+    private val artistCache = HashMap<String, ArtistResponse?>()
+    private val albumCache = HashMap<String, io.github.sonic_liberation.spotify_gql_client.gql.album.GetAlbumResponse?>()
+
+    private suspend fun fetchArtist(uri: String): ArtistResponse? {
+        if (artistCache.containsKey(uri)) return artistCache[uri]
+        val response = spotifyGQLClient.artist.getArtist(uri)
+        artistCache[uri] = response
+        return response
+    }
+
+    private suspend fun fetchAlbum(uri: String) = if (albumCache.containsKey(uri)) {
+        albumCache[uri]
+    } else {
+        spotifyGQLClient.album.getAlbum(uri).also { albumCache[uri] = it }
+    }
+
     override suspend fun getArtist(id: String): MetadataArtist.Detailed {
         val uri = "spotify:artist:$id"
-        val response = spotifyGQLClient.artist.getArtist(uri)
+        val response = fetchArtist(uri)
             ?: throw Exception("Artist not found: $id")
         return response.toMetadataArtistDetailed()
     }
 
     override suspend fun artistOverview(id: String): MetadataArtistOverview {
         val uri = "spotify:artist:$id"
-        val response = spotifyGQLClient.artist.getArtist(uri)
+        val response = fetchArtist(uri)
             ?: throw Exception("Artist not found: $id")
 
         val artist = response.data.artistUnion.toMetadataArtistDetailed()
-        val top10Tracks = response.data.artistUnion.discography?.topTracks?.items
-            ?.take(10)?.mapNotNull { it.track?.toMetadataTrack() } ?: emptyList()
+        val top10Tracks = resolveTopTracks(response)
 
         val discography = response.data.artistUnion.discography
         val albums = discography?.popularReleasesAlbums?.items?.map { it.toMetadataAlbumDetailed() } ?: emptyList()
@@ -114,12 +131,140 @@ class RealMetadataArtistAPI(val spotifyGQLClient: SpotifyGQLClient) : MetadataAr
 
     override suspend fun getArtistTop10Tracks(id: String): List<MetadataTrack> {
         val uri = "spotify:artist:$id"
-        val response = spotifyGQLClient.artist.getArtist(uri)
-            ?: return emptyList()
+        val response = fetchArtist(uri) ?: return emptyList()
+        return resolveTopTracks(response)
+    }
 
-        val topTracks =
-            response.data.artistUnion.discography?.topTracks?.items ?: return emptyList()
-        return topTracks.take(10).mapNotNull { it.track?.toMetadataTrack() }
+    /**
+     * Spotify's artist payload does not always list the popular tracks as `discography.topTracks`
+     * (some artists only expose a small discography, some use `discography.albums` / `singles`,
+     * and a few have no discography at all). Build the list from whatever the payload has and
+     * never drop a track just because its album/full payload is missing.
+     */
+    private suspend fun resolveTopTracks(response: ArtistResponse): List<MetadataTrack> {
+        val discography = response.data.artistUnion.discography
+        val fromTopTracks = discography?.topTracks?.items?.mapNotNull { it.track?.toMetadataTrack() }
+            .orEmpty()
+            .filter { it.id.isNotBlank() && it.title.isNotBlank() }
+        if (fromTopTracks.isNotEmpty()) return fromTopTracks.take(10)
+
+        // Fallback 1: flat release lists in the same payload. `albums`/`singles`/`compilations`
+        // group entries are `{ releases: { items: [ReleaseItem] } }`; `popularReleasesAlbums`
+        // and `latest` carry ReleaseItem fields directly.
+        val discographyItems = ArrayList<ReleaseItem>()
+        discography?.popularReleasesAlbums?.items?.let { discographyItems += it }
+        for (section in listOfNotNull(discography?.albums, discography?.singles, discography?.compilations)) {
+            for (entry in section.items) {
+                entry.releases?.items?.let { discographyItems += it }
+                entry.asReleaseItem()?.let { discographyItems += it }
+            }
+        }
+        discography?.latest?.let { discographyItems += it }
+        val tracks = ArrayList<MetadataTrack>()
+        for (release in discographyItems.distinctBy { it.uri ?: it.id ?: it.name }) {
+            val releaseUri = release.uri?.takeIf { it.startsWith("spotify:album:") }
+                ?: release.id?.let { "spotify:album:$it" }
+                ?: continue
+            appendAlbumTracks(tracks, releaseUri)
+            if (tracks.size >= 10) return tracks.take(10)
+        }
+        if (tracks.isNotEmpty()) return tracks
+
+        // Fallback 2: no topTracks and no usable releases - pull the full discography page.
+        val uri = response.data.artistUnion.uri
+            ?: "spotify:artist:${response.data.artistUnion.id.orEmpty()}"
+                .takeIf { response.data.artistUnion.id.orEmpty().isNotBlank() }
+            ?: return emptyList()
+        val all = try {
+            spotifyGQLClient.artist.discographyAll(uri = uri, offset = 0, limit = 20)?.data?.artistUnion?.discography?.all
+        } catch (e: Exception) {
+            println("[ArtistAPI] discographyAll fallback failed: ${e.message}")
+            null
+        } ?: return emptyList()
+        for (group in all.items) {
+            for (release in group.releases?.items.orEmpty()) {
+                val releaseUri = release.uri?.takeIf { it.startsWith("spotify:album:") }
+                    ?: release.id?.let { "spotify:album:$it" }
+                    ?: continue
+                appendAlbumTracks(tracks, releaseUri)
+                if (tracks.size >= 10) return tracks.take(10)
+            }
+        }
+        return tracks
+    }
+
+    private suspend fun appendAlbumTracks(target: MutableList<MetadataTrack>, releaseUri: String) {
+        // Missing/throwing album pages must not abort the rest of the artist's discography.
+        val album = try {
+            fetchAlbum(releaseUri)?.data?.albumUnion
+        } catch (e: Exception) {
+            println("[ArtistAPI] album lookup failed for $releaseUri: ${e.message}")
+            null
+        } ?: return
+        for (item in album.tracksV2?.items.orEmpty()) {
+            val t = item.track ?: continue
+            if (t.name.isBlank() || t.uri.isBlank()) continue
+            val track = trackFromAlbumTrack(t, album)
+            if (target.none { it.id == track.id }) target.add(track)
+        }
+    }
+
+    private fun trackFromAlbumTrack(
+        t: io.github.sonic_liberation.spotify_gql_client.gql.TrackV2,
+        album: io.github.sonic_liberation.spotify_gql_client.gql.Album,
+    ): MetadataTrack {
+        val albumUri = album.uri
+        val albumName = album.name
+        val albumType = when (album.type?.uppercase()) {
+            "SINGLE" -> MetadataAlbumType.Single
+            "COMPILATION" -> MetadataAlbumType.Collection
+            else -> MetadataAlbumType.Album
+        }
+        val cover = album.coverArt?.sources?.map { Thumbnail(it.url, it.width ?: 0, it.height ?: 0) }.orEmpty()
+        val albumArtists = album.artists?.items?.mapNotNull { a ->
+            val label = a.profile?.name ?: return@mapNotNull null
+            if (a.uri.isBlank() || label.isBlank()) null else MetadataArtist.Basic(
+                id = a.uri.removePrefix("spotify:artist:"),
+                name = label,
+                thumbnails = emptyList(),
+                externalUri = a.uri,
+            )
+        }.orEmpty()
+        val trackArtists = t.artists?.items?.mapNotNull { a ->
+            val label = a.profile?.name ?: return@mapNotNull null
+            if (a.uri.isBlank() || label.isBlank()) null else MetadataArtist.Basic(
+                id = a.uri.removePrefix("spotify:artist:"),
+                name = label,
+                thumbnails = emptyList(),
+                externalUri = a.uri,
+            )
+        }.orEmpty()
+        val artists = (trackArtists + albumArtists).distinctBy { it.id }
+        return MetadataTrack(
+            id = t.uri.removePrefix("spotify:track:"),
+            title = t.name,
+            durationMs = t.duration?.totalMilliseconds ?: 0L,
+            trackNumber = t.trackNumber ?: 0,
+            discNumber = t.discNumber ?: 0,
+            artists = artists,
+            album = MetadataAlbum.Detailed(
+                id = albumUri.removePrefix("spotify:album:"),
+                title = albumName,
+                description = null,
+                thumbnails = cover,
+                albumType = albumType,
+                artists = artists,
+                externalUri = albumUri,
+                releaseDate = album.date?.isoString,
+                genres = emptyList(),
+                trackCount = album.tracksV2?.totalCount ?: 0,
+            ),
+            explicit = t.contentRating?.label?.let { it != "NONE" && it != "" } ?: false,
+            popularity = null,
+            isrcCode = null,
+            externalUri = t.uri,
+            thumbnails = cover,
+        )
     }
 
     override suspend fun relatedArtists(
@@ -232,7 +377,8 @@ class RealMetadataArtistAPI(val spotifyGQLClient: SpotifyGQLClient) : MetadataAr
             null
         )
 
-        val items = library.items.mapNotNull { libItem ->
+        val rawItems = library.items
+        val items = rawItems.mapNotNull { libItem ->
             val itemData = when (val itemWrapper = libItem.item) {
                 is ArtistResponseWrapper -> itemWrapper.data
                 else -> null
@@ -257,10 +403,21 @@ class RealMetadataArtistAPI(val spotifyGQLClient: SpotifyGQLClient) : MetadataAr
             )
         }
 
+        // Paginate on the raw server page size; filtered/unmapped entries must not stall paging.
+        val fetched = paging.offset + rawItems.size
+        val nextPagination = when {
+            rawItems.isEmpty() -> null
+            library.totalCount > 0 -> if (fetched < library.totalCount) {
+                PaginationStrategy.Offset(offset = fetched, limit = paging.limit)
+            } else null
+            rawItems.size >= paging.limit -> PaginationStrategy.Offset(offset = fetched, limit = paging.limit)
+            else -> null
+        }
+
         return PaginationResult(
             items = items,
             totalCount = library.totalCount,
-            nextPagination = paging.nextOffset(items.size),
+            nextPagination = nextPagination,
         )
     }
 
@@ -308,76 +465,47 @@ class RealMetadataArtistAPI(val spotifyGQLClient: SpotifyGQLClient) : MetadataAr
     }
 
     private fun TopTrack.toMetadataTrack(): MetadataTrack {
-        val albumData = albumOfTrack ?: return MetadataTrack(
-            id = id,
-            title = name,
-            durationMs = duration?.totalMilliseconds ?: 0,
-            trackNumber = trackNumber,
-            discNumber = discNumber,
-            artists = artists?.items?.map { artist ->
-                MetadataArtist.Basic(
-                    id = artist.uri.removePrefix("spotify:artist:"),
-                    name = artist.profile?.name ?: "",
-                    thumbnails = emptyList(),
-                    externalUri = artist.uri,
-                )
-            }.orEmpty(),
-            album = MetadataAlbum.Detailed(
-                id = "",
-                title = "",
-                description = null,
+        val albumData = albumOfTrack
+        val albumUri = albumData?.uri ?: ""
+        val cover = albumData?.coverArt?.sources?.map {
+            Thumbnail(
+                it.url,
+                it.height ?: 0,
+                it.width ?: 0
+            )
+        }.orEmpty()
+        val artistItems = artists?.items?.map { artist ->
+            MetadataArtist.Basic(
+                id = artist.uri.removePrefix("spotify:artist:"),
+                name = artist.profile?.name ?: "",
                 thumbnails = emptyList(),
-                albumType = MetadataAlbumType.Album,
-                artists = emptyList(),
-                externalUri = null,
-                releaseDate = null,
-                genres = emptyList(),
-                trackCount = 0,
-            ),
-            explicit = contentRating?.label?.let { it != "NONE" } ?: false,
-            popularity = null,
-            isrcCode = null,
-            externalUri = uri,
-            thumbnails = null,
-        )
-
+                externalUri = artist.uri,
+            )
+        }.orEmpty()
         return MetadataTrack(
-            id = id,
+            id = id.ifEmpty { uri.removePrefix("spotify:track:") },
             title = name,
             durationMs = duration?.totalMilliseconds ?: 0,
             trackNumber = trackNumber,
             discNumber = discNumber,
-            artists = artists?.items?.map { artist ->
-                MetadataArtist.Basic(
-                    id = artist.uri.removePrefix("spotify:artist:"),
-                    name = artist.profile?.name ?: "",
-                    thumbnails = emptyList(),
-                    externalUri = artist.uri,
-                )
-            }.orEmpty(),
+            artists = artistItems,
             album = MetadataAlbum.Detailed(
-                id = albumData.uri.removePrefix("spotify:album:"),
-                title = albumData.name ?: "",
+                id = albumUri.removePrefix("spotify:album:"),
+                title = albumData?.name ?: "",
                 description = null,
-                thumbnails = albumData.coverArt?.sources?.map {
-                    Thumbnail(
-                        it.url,
-                        it.height ?: 0,
-                        it.width ?: 0
-                    )
-                }.orEmpty(),
+                thumbnails = cover,
                 albumType = MetadataAlbumType.Album,
                 artists = emptyList(),
-                externalUri = albumData.uri,
+                externalUri = albumUri.ifEmpty { null },
                 releaseDate = null,
                 genres = emptyList(),
                 trackCount = 0,
             ),
             explicit = contentRating?.label?.let { it != "NONE" } ?: false,
-            popularity = null,
+            popularity = playcount?.toIntOrNull(),
             isrcCode = null,
             externalUri = uri,
-            thumbnails = null,
+            thumbnails = cover,
         )
     }
 
