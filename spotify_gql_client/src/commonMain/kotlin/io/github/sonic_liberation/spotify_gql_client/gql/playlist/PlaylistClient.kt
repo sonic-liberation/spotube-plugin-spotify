@@ -52,6 +52,25 @@ class PlaylistClient(client: HttpClientAPI): SpotifyGQLBaseClient(client) {
         return post<PlaylistV2Response, FetchPlaylistRequest>(SPOTIFY_GQL_ENDPOINT, request)
     }
 
+    /**
+     * The entries of a playlist that hold any of [trackUris]. Removing is done by entry id (`uid`), not by
+     * track, so a track that is in the playlist twice has two.
+     */
+    suspend fun findEntryUids(playlistUri: String, trackUris: Set<String>): List<String> {
+        val uids = mutableListOf<String>()
+        var offset = 0
+        while (true) {
+            val content = fetchPlaylist(uri = playlistUri, offset = offset, limit = ENTRY_PAGE)
+                ?.data?.playlistV2?.content
+                ?: throw Exception("Could not read the playlist: $playlistUri")
+            content.items.forEach { item ->
+                if (item.uid.isNotEmpty() && item.itemV2?.data?.uri in trackUris) uids += item.uid
+            }
+            offset += content.items.size
+            if (content.items.isEmpty() || offset >= content.totalCount) return uids
+        }
+    }
+
     suspend fun followPlaylist(uris: List<String>): RootlistMutationResponse? {
         val request = FollowPlaylistRequest(
             variables = FollowPlaylistVariables(uris = uris),
@@ -214,5 +233,9 @@ class PlaylistClient(client: HttpClientAPI): SpotifyGQLBaseClient(client) {
         )
 
         return post<RemoveFromPlaylistResponse, RemoveFromPlaylistRequest>(SPOTIFY_GQL_ENDPOINT, request)
+    }
+
+    private companion object {
+        const val ENTRY_PAGE = 100
     }
 }
