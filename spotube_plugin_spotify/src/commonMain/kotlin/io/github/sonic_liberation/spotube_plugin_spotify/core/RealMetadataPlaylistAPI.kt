@@ -269,9 +269,15 @@ class RealMetadataPlaylistAPI(val spotifyGQLClient: SpotifyGQLClient) : Metadata
         if (trackIds.isEmpty()) return
         val playlistUri = "spotify:playlist:$playlistId"
 
+        val uids = spotifyGQLClient.playlist.findEntryUids(
+            playlistUri = playlistUri,
+            trackUris = trackIds.mapTo(HashSet()) { "spotify:track:$it" },
+        )
+        if (uids.isEmpty()) return
+
         spotifyGQLClient.playlist.removeTracksFromPlaylist(
             playlistUri = playlistUri,
-            uids = trackIds,
+            uids = uids,
         )
     }
 

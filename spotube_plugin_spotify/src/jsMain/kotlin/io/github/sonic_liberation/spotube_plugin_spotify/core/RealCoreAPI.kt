@@ -230,7 +230,6 @@ class RealCoreAPI(
 
         console.log("Requesting token with URL: $accessTokenUrl")
         console.log("Requesting token with User-Agent: $userAgent")
-        console.log("Requesting token with sp_dc: $spDc")
 
         return client.get {
             url(accessTokenUrl)
