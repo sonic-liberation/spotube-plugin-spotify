@@ -20,12 +20,46 @@ package io.github.sonic_liberation.spotube_plugin_spotify.core
 import io.github.sonic_liberation.spotify_gql_client.gql.AlbumOfTrack
 import io.github.sonic_liberation.spotify_gql_client.gql.ArtistList
 import io.github.sonic_liberation.spotify_gql_client.gql.ContentRating
+import io.github.sonic_liberation.spotify_gql_client.gql.CoverArt
+import io.github.sonic_liberation.spotify_gql_client.gql.ImageSource
+import io.github.sonic_liberation.spotify_gql_client.gql.ImageSourceV2
+import io.github.sonic_liberation.spotify_gql_client.gql.PlaylistImages
 import io.github.sonic_liberation.spotify_gql_client.gql.TrackDuration
 import org.spotube.plugin_interfaces.plugin_apis.metadata.album.MetadataAlbum
 import org.spotube.plugin_interfaces.plugin_apis.metadata.album.MetadataAlbumType
 import org.spotube.plugin_interfaces.plugin_apis.metadata.artist.MetadataArtist
 import org.spotube.plugin_interfaces.plugin_apis.metadata.common.Thumbnail
 import org.spotube.plugin_interfaces.plugin_apis.metadata.track.MetadataTrack
+
+// Image fields arrive in a few shapes: some payloads put width/height while others only carry
+// maxWidth/maxHeight, and blank URLs occasionally sit next to usable sources. Normalise all of
+// them in one place so artwork is never silently dropped by a mapping site.
+internal fun List<ImageSource>.toThumbnails(): List<Thumbnail> = mapNotNull { source ->
+    val url = source.url
+    if (url.isBlank()) null else Thumbnail(
+        url = url,
+        width = source.width?.takeIf { it > 0 } ?: source.maxWidth?.takeIf { it > 0 } ?: 0,
+        height = source.height?.takeIf { it > 0 } ?: source.maxHeight?.takeIf { it > 0 } ?: 0,
+    )
+}
+
+// ImageV2 always carries maxWidth/maxHeight only (entity cover art in home/library entities).
+internal fun List<ImageSourceV2>.toThumbnails(): List<Thumbnail> = mapNotNull { source ->
+    val url = source.url
+    if (url.isBlank()) null else Thumbnail(
+        url = url,
+        width = source.maxWidth?.takeIf { it > 0 } ?: 0,
+        height = source.maxHeight?.takeIf { it > 0 } ?: 0,
+    )
+}
+
+internal fun CoverArt?.toThumbnails(): List<Thumbnail> = this?.sources?.toThumbnails().orEmpty()
+
+internal fun PlaylistImages?.toThumbnails(): List<Thumbnail> = this?.items.orEmpty()
+    .asSequence()
+    .map { it.sources.toThumbnails() }
+    .firstOrNull { it.isNotEmpty() }
+    .orEmpty()
 
 /**
  * Single place that turns a track payload shared by liked tracks, artist top tracks and
@@ -66,9 +100,7 @@ internal fun buildMetadataTrack(
             )
         }
     }
-    val coverThumbnails = albumOfTrack?.coverArt?.sources?.map { s ->
-        Thumbnail(s.url, s.width ?: 0, s.height ?: 0)
-    }.orEmpty()
+    val coverThumbnails = albumOfTrack?.coverArt.toThumbnails()
 
     return MetadataTrack(
         id = uri.removePrefix("spotify:track:"),

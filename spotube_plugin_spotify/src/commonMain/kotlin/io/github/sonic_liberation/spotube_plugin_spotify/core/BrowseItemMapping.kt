@@ -47,7 +47,7 @@ internal const val MADE_FOR_YOU_PAGE_URI = "spotify:page:0JQ5DAt0tbjZptfcdMSKl3"
 
 private val HTML_REGEX = Regex("<[^>]*>")
 
-private fun cleanText(text: String?): String? = text?.replace(HTML_REGEX, "")
+internal fun cleanText(text: String?): String? = text?.replace(HTML_REGEX, "")
 
 private fun JsonObject.str(key: String): String? =
     (this[key] as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull
@@ -64,22 +64,33 @@ private fun JsonObject.collectThumbnails(result: MutableList<Thumbnail>, depth: 
 
     fun addSources(sources: JsonArray?) {
         sources?.forEach { el ->
+            if (result.isNotEmpty()) return@forEach
             val o = el as? JsonObject ?: return@forEach
-            val url = o.str("url") ?: return@forEach
-            val width = o.intVal("width") ?: o.intVal("maxWidth") ?: 0
-            val height = o.intVal("height") ?: o.intVal("maxHeight") ?: 0
+            val url = o.str("url")?.takeIf { it.isNotBlank() } ?: return@forEach
+            val width = o.intVal("width")?.takeIf { it > 0 }
+                ?: o.intVal("maxWidth")?.takeIf { it > 0 } ?: 0
+            val height = o.intVal("height")?.takeIf { it > 0 }
+                ?: o.intVal("maxHeight")?.takeIf { it > 0 } ?: 0
             result.add(Thumbnail(url, width, height))
         }
     }
 
-    // Playlist/Album shape: images.items[0].sources[]
-    objVal("images")?.arrVal("items")?.firstOrNull()?.let { it as? JsonObject }?.let { first ->
-        addSources(first.arrVal("sources"))
+    // Playlist/Album shape: images.items[*].sources[]. Some payloads leave the first slot empty
+    // and only populate a later one, so walk every slot until we get a usable source.
+    objVal("images")?.arrVal("items")?.forEach { item ->
+        if (result.isNotEmpty()) return@forEach
+        (item as? JsonObject)?.let { addSources(it.arrVal("sources")) }
+    }
+    // PseudoPlaylist / generic shape: image.sources[]
+    objVal("image")?.let { image ->
+        addSources(image.arrVal("sources"))
+        if (result.isEmpty()) addSources(image.objVal("data")?.arrVal("sources"))
     }
     // Album shape: coverArt.sources[]
     addSources(objVal("coverArt")?.arrVal("sources"))
-    // Artist shape: visuals.avatarImage.sources[]
+    // Artist/user shape: visuals.avatarImage.sources[] / avatar.sources[]
     addSources(objVal("visuals")?.objVal("avatarImage")?.arrVal("sources"))
+    addSources(objVal("avatar")?.arrVal("sources"))
     // Entity shape: visualIdentityTrait.squareCoverImage.image.data.sources[]
     objVal("visualIdentityTrait")?.let { vit ->
         val image = vit.objVal("squareCoverImage")?.objVal("image")
@@ -98,16 +109,22 @@ private fun JsonObject.thumbnailsFromJson(): List<Thumbnail> {
 
 private fun rawOwner(o: JsonObject): MetadataUser? {
     val owner = o.objVal("ownerV2")?.objVal("data") ?: return null
-    val uri = owner.str("uri") ?: return null
+    val uri = owner.str("uri") ?: ""
     val username = owner.str("username") ?: ""
+    val displayName = owner.str("name") ?: ""
+    if (uri.isBlank() && username.isBlank() && displayName.isBlank()) return null
     return MetadataUser(
         id = username.ifEmpty { uri.removePrefix("spotify:user:") },
-        username = username,
-        displayName = owner.str("name") ?: "",
+        username = username.ifEmpty { displayName },
+        displayName = displayName.ifEmpty { username },
         thumbnails = owner.objVal("avatar")?.arrVal("sources")?.mapNotNull { el ->
             val src = el as? JsonObject ?: return@mapNotNull null
-            val url = src.str("url") ?: return@mapNotNull null
-            Thumbnail(url, src.intVal("width") ?: 0, src.intVal("height") ?: 0)
+            val url = src.str("url")?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
+            Thumbnail(
+                url,
+                src.intVal("width")?.takeIf { it > 0 } ?: src.intVal("maxWidth")?.takeIf { it > 0 } ?: 0,
+                src.intVal("height")?.takeIf { it > 0 } ?: src.intVal("maxHeight")?.takeIf { it > 0 } ?: 0,
+            )
         }.orEmpty(),
         externalUri = uri,
     )
@@ -136,18 +153,19 @@ private fun rawEnvelopeToBrowseItems(root: JsonObject, depth: Int): List<Metadat
 
     val identity = data.objVal("identityTrait")
     val typed = data.objVal("typedEntity")
-    val uri = data.str("uri")
-        ?: identity?.str("uri")
-        ?: root.str("_uri")
-        ?: root.str("uri")
-        ?: typed?.str("uri")
-        ?: return out
-    val name = data.str("name")
-        ?: identity?.str("name")
-        ?: typed?.str("name")
-        ?: data.objVal("profile")?.str("name")
-        ?: return out
-    if (uri.isBlank() || name.isBlank()) return out
+    val uri = listOfNotNull(
+        data.str("uri"),
+        identity?.str("uri"),
+        root.str("_uri"),
+        root.str("uri"),
+        typed?.str("uri"),
+    ).firstOrNull { it.isNotBlank() } ?: return out
+    val name = listOfNotNull(
+        data.str("name"),
+        identity?.str("name"),
+        typed?.str("name"),
+        data.objVal("profile")?.str("name"),
+    ).firstOrNull { it.isNotBlank() } ?: return out
 
     val description = data.str("description") ?: identity?.str("description") ?: typed?.str("description")
     val thumbs = data.thumbnailsFromJson().ifEmpty { root.thumbnailsFromJson() }
@@ -213,21 +231,21 @@ private fun EntityResponseWrapper.toEntityBrowseItems(): List<MetadataBrowseItem
     val entity = data ?: return emptyList()
     val identity = entity.identityTrait
     val typed = entity.typedEntity
-    val uri = wrapperUri
-        ?: entity.uri
-        ?: identity?.uri
-        ?: typed?.str("uri")
-        ?: return emptyList()
-    val name = identity?.name
-        ?: typed?.str("name")
-        ?: return emptyList()
-    if (name.isBlank()) return emptyList()
+    val uri = listOfNotNull(
+        wrapperUri,
+        entity.uri,
+        identity?.uri,
+        typed?.str("uri"),
+    ).firstOrNull { it.isNotBlank() } ?: return emptyList()
+    val name = listOfNotNull(
+        identity?.name,
+        typed?.str("name"),
+    ).firstOrNull { it.isNotBlank() } ?: return emptyList()
 
-    val thumbs = entity.visualIdentityTrait?.squareCoverImage?.image?.data?.sources?.map { src ->
-        Thumbnail(src.url, src.maxWidth ?: 0, src.maxHeight ?: 0)
-    }.orEmpty().ifEmpty {
-        typed?.thumbnailsFromJson().orEmpty()
-    }
+    val thumbs = entity.visualIdentityTrait?.squareCoverImage?.image?.data?.sources
+        ?.toThumbnails()
+        .orEmpty()
+        .ifEmpty { typed?.thumbnailsFromJson().orEmpty() }
     val description = identity?.description ?: typed?.str("description")
     val hint = listOfNotNull(
         identity?.type,
@@ -287,14 +305,18 @@ private fun EntityResponseWrapper.toEntityBrowseItems(): List<MetadataBrowseItem
 fun rawJsonToMetadataPlaylist(raw: JsonObject): MetadataPlaylist? {
     val data = (raw["data"] as? JsonObject) ?: raw
     val identity = data.objVal("identityTrait")
-    val uri = data.str("uri")
-        ?: identity?.str("uri")
-        ?: raw.str("_uri")
-        ?: raw.str("uri")
-        ?: return null
+    val uri = listOfNotNull(
+        data.str("uri"),
+        identity?.str("uri"),
+        raw.str("_uri"),
+        raw.str("uri"),
+    ).firstOrNull { it.isNotBlank() } ?: return null
     if (!uri.startsWith("spotify:playlist:") && !uri.startsWith("spotify:collection:")) return null
-    val name = data.str("name") ?: identity?.str("name") ?: return null
-    if (name.isBlank()) return null
+    val name = listOfNotNull(
+        data.str("name"),
+        identity?.str("name"),
+        raw.str("name"),
+    ).firstOrNull { it.isNotBlank() } ?: return null
     return MetadataPlaylist(
         id = uri.removePrefix("spotify:playlist:"),
         title = name,
@@ -318,17 +340,9 @@ fun ResponseWrapper.toBrowseItems(): List<MetadataBrowseItem> {
 private fun ResponseWrapper.toKnownBrowseItem(): MetadataBrowseItem? {
     return when (this) {
         is AlbumResponseWrapper -> {
-            val uri = data?.uri ?: return null
-            val name = data?.name ?: return null
-            val thumbnails =
-                data?.coverArt?.sources?.map {
-                    Thumbnail(
-                        it.url,
-                        it.width ?: 0,
-                        it.height ?: 0
-                    )
-                }
-                    .orEmpty()
+            val uri = data?.uri?.takeIf { it.isNotBlank() } ?: return null
+            val name = data?.name?.takeIf { it.isNotBlank() } ?: return null
+            val thumbnails = data?.coverArt.toThumbnails()
 
             MetadataBrowseItem.Album(
                 MetadataAlbum.Basic(
@@ -351,17 +365,15 @@ private fun ResponseWrapper.toKnownBrowseItem(): MetadataBrowseItem? {
         }
 
         is PlaylistResponseWrapper -> {
-            val uri = data?.uri ?: return null
-            val name = data?.name ?: return null
-            val thumbnails =
-                data?.images?.items?.firstOrNull()?.sources?.map {
-                    Thumbnail(
-                        it.url,
-                        it.width ?: 0,
-                        it.height ?: 0
-                    )
-                }
-                    .orEmpty()
+            val uri = data?.uri?.takeIf { it.isNotBlank() }
+                ?: wrapperUri?.takeIf { it.isNotBlank() }
+                ?: return null
+            val name = data?.name?.takeIf { it.isNotBlank() } ?: return null
+            val thumbnails = data?.images.toThumbnails()
+            val ownerData = data?.ownerV2?.data
+            val ownerName = ownerData?.username?.takeIf { it.isNotBlank() }
+                ?: ownerData?.name.orEmpty()
+            val ownerUri = ownerData?.uri.orEmpty()
 
             MetadataBrowseItem.Playlist(
                 MetadataPlaylist(
@@ -371,35 +383,21 @@ private fun ResponseWrapper.toKnownBrowseItem(): MetadataBrowseItem? {
                     thumbnails = thumbnails,
                     trackCount = data?.content?.totalCount ?: 0,
                     externalUri = uri,
-                    owner = if (data?.ownerV2 != null) MetadataUser(
-                        id = data?.ownerV2?.data?.uri?.removePrefix("spotify:user:") ?: "",
-                        username = data?.ownerV2?.data?.username ?: "",
-                        displayName = data?.ownerV2?.data?.name ?: "",
-                        thumbnails = data?.ownerV2?.data?.avatar?.sources?.map {
-                            Thumbnail(
-                                it.url,
-                                it.width ?: 0,
-                                it.height ?: 0
-                            )
-                        }.orEmpty(),
-                        externalUri = data?.ownerV2?.data?.uri ?: "",
+                    owner = if (ownerData != null && (ownerUri.isNotBlank() || ownerName.isNotBlank())) MetadataUser(
+                        id = ownerName.ifBlank { ownerUri.removePrefix("spotify:user:") },
+                        username = ownerName,
+                        displayName = ownerData.name.ifBlank { ownerName },
+                        thumbnails = ownerData.avatar?.sources.orEmpty().toThumbnails(),
+                        externalUri = ownerUri,
                     ) else null,
                 )
             )
         }
 
         is ArtistResponseWrapper -> {
-            val uri = data?.uri ?: return null
-            val name = data?.profile?.name ?: return null
-            val thumbnails =
-                data?.visuals?.avatarImage?.sources?.map {
-                    Thumbnail(
-                        it.url,
-                        it.width ?: 0,
-                        it.height ?: 0
-                    )
-                }
-                    .orEmpty()
+            val uri = data?.uri?.takeIf { it.isNotBlank() } ?: return null
+            val name = data?.profile?.name?.takeIf { it.isNotBlank() } ?: return null
+            val thumbnails = data?.visuals?.avatarImage?.sources.orEmpty().toThumbnails()
 
             MetadataBrowseItem.Artist(
                 MetadataArtist.Basic(
@@ -412,19 +410,11 @@ private fun ResponseWrapper.toKnownBrowseItem(): MetadataBrowseItem? {
         }
 
         is TrackResponseWrapper -> {
-            val uri = data?.uri ?: return null
-            val name = data?.name ?: return null
-            val thumbnails =
-                data?.albumOfTrack?.coverArt?.sources?.map {
-                    Thumbnail(
-                        it.url,
-                        it.width ?: 0,
-                        it.height ?: 0
-                    )
-                }
-                    .orEmpty()
-            val albumUri = data?.albumOfTrack?.uri ?: return null
-            val albumName = data?.albumOfTrack?.name ?: return null
+            val uri = data?.uri?.takeIf { it.isNotBlank() } ?: return null
+            val name = data?.name?.takeIf { it.isNotBlank() } ?: return null
+            val thumbnails = data?.albumOfTrack?.coverArt.toThumbnails()
+            val albumUri = data?.albumOfTrack?.uri?.takeIf { it.isNotBlank() } ?: return null
+            val albumName = data?.albumOfTrack?.name?.takeIf { it.isNotBlank() } ?: return null
 
             MetadataBrowseItem.Track(
                 MetadataTrack(
@@ -461,7 +451,7 @@ private fun ResponseWrapper.toKnownBrowseItem(): MetadataBrowseItem? {
                         ?: data?.trackDuration?.totalMilliseconds ?: 0,
                     popularity = null,
                     trackNumber = data?.trackNumber ?: 0,
-                    thumbnails = null,
+                    thumbnails = thumbnails,
                 )
             )
         }

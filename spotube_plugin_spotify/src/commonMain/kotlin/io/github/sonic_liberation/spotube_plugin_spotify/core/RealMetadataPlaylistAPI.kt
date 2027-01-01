@@ -22,14 +22,16 @@ package io.github.sonic_liberation.spotube_plugin_spotify.core
 import org.spotube.plugin_interfaces.plugin_apis.metadata.album.MetadataAlbum
 import org.spotube.plugin_interfaces.plugin_apis.metadata.album.MetadataAlbumType
 import org.spotube.plugin_interfaces.plugin_apis.metadata.artist.MetadataArtist
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import org.spotube.plugin_interfaces.plugin_apis.metadata.common.PaginationResult
 import org.spotube.plugin_interfaces.plugin_apis.metadata.common.PaginationStrategy
-import org.spotube.plugin_interfaces.plugin_apis.metadata.common.Thumbnail
 import org.spotube.plugin_interfaces.plugin_apis.metadata.playlist.MetadataPlaylist
 import org.spotube.plugin_interfaces.plugin_apis.metadata.playlist.MetadataPlaylistAPI
 import org.spotube.plugin_interfaces.plugin_apis.metadata.track.MetadataTrack
 import org.spotube.plugin_interfaces.plugin_apis.metadata.user.MetadataUser
-import io.github.sonic_liberation.spotify_gql_client.gql.EntityResponseWrapper
 import io.github.sonic_liberation.spotify_gql_client.gql.LibraryPseudoPlaylistResponseWrapper
 import io.github.sonic_liberation.spotify_gql_client.gql.Playlist
 import io.github.sonic_liberation.spotify_gql_client.gql.PlaylistResponseWrapper
@@ -42,9 +44,40 @@ import io.github.sonic_liberation.spotify_gql_client.gql.playlist.PlaylistItem
 class RealMetadataPlaylistAPI(val spotifyGQLClient: SpotifyGQLClient) : MetadataPlaylistAPI {
     private var dailyMixCache: List<MetadataPlaylist>? = null
     private val playlistCache = HashMap<String, MetadataPlaylist>()
+    // Cross-page dedupe: the host appends pages without deduping and keys rows by playlist id,
+    // so a playlist repeated by Spotify (or a Daily Mix that also appears in a later page) would
+    // otherwise produce duplicate rows and duplicate LazyColumn keys.
+    private val librarySeenIds = mutableSetOf<String>()
 
     private fun rememberPlaylist(playlist: MetadataPlaylist) {
         playlistCache[playlist.id] = playlist
+    }
+
+    /**
+     * Detail responses are sometimes sparser than the listing (e.g. an editorial playlist whose
+     * fetchPlaylist payload omits images or description) and vice versa. Always merge the two so
+     * a fetched title never wipes out the cover we already know (and a fetched cover fills in a
+     * listing with no artwork).
+     */
+    private fun mergePlaylist(
+        fetched: MetadataPlaylist,
+        known: MetadataPlaylist?,
+        fallbackId: String = "",
+        fallbackUri: String = "",
+    ): MetadataPlaylist {
+        return fetched.copy(
+            id = fetched.id.takeIf { it.isNotBlank() }
+                ?: known?.id?.takeIf { it.isNotBlank() }
+                ?: fallbackId,
+            title = fetched.title.takeIf { it.isNotBlank() } ?: known?.title.orEmpty(),
+            description = fetched.description?.takeIf { it.isNotBlank() } ?: known?.description,
+            thumbnails = fetched.thumbnails.ifEmpty { known?.thumbnails.orEmpty() },
+            trackCount = fetched.trackCount.takeIf { it > 0 } ?: known?.trackCount ?: 0,
+            externalUri = fetched.externalUri?.takeIf { it.isNotBlank() }
+                ?: known?.externalUri?.takeIf { it.isNotBlank() }
+                ?: fallbackUri,
+            owner = fetched.owner ?: known?.owner,
+        )
     }
 
     /**
@@ -83,25 +116,66 @@ class RealMetadataPlaylistAPI(val spotifyGQLClient: SpotifyGQLClient) : Metadata
 
     override suspend fun getPlaylist(id: String): MetadataPlaylist {
         val uri = "spotify:playlist:$id"
-        val response = spotifyGQLClient.playlist.fetchPlaylist(uri)
-            ?: return playlistCache[id] ?: throw Exception("Playlist not found: $id")
+        val known = playlistCache[id]
+        val response = try {
+            spotifyGQLClient.playlist.fetchPlaylist(uri)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            known?.let { return it }
+            throw e
+        } ?: return known ?: throw Exception("Playlist not found: $id")
         val playlist = response.data.playlistV2.toMetadataPlaylist()
-        // fetchPlaylist can come back with an empty name (e.g. for mixes/editorial lists);
-        // fall back to the title we already know from the library/home listing.
-        if (playlist.title.isBlank()) {
-            playlistCache[id]?.let { known ->
-                if (known.title.isNotBlank()) {
-                    return known.copy(
-                        description = playlist.description?.takeIf { it.isNotBlank() } ?: known.description,
-                        thumbnails = playlist.thumbnails.ifEmpty { known.thumbnails },
-                        trackCount = playlist.trackCount.takeIf { it > 0 } ?: known.trackCount,
-                        owner = playlist.owner ?: known.owner,
-                    )
-                }
+        val merged = mergePlaylist(playlist, known, fallbackId = id, fallbackUri = uri)
+        rememberPlaylist(merged)
+        return merged
+    }
+
+    /**
+     * Library listings often omit cover art (or even the display name) for a few entries, while
+     * `fetchPlaylist` has them. Refresh only the items that need it, with small bounded
+     * concurrency so a library page with many bare entries still loads promptly.
+     */
+    private suspend fun enrichPlaylists(items: List<MetadataPlaylist>): List<MetadataPlaylist> {
+        val needsDetail = items.filter { item ->
+            item.externalUri?.startsWith("spotify:playlist:") == true &&
+                item.id.isNotBlank() &&
+                !item.id.contains(':') &&
+                (item.thumbnails.isEmpty() || item.title.isBlank())
+        }
+        if (needsDetail.isEmpty()) return items
+        val resolved = HashMap<String, MetadataPlaylist>()
+        needsDetail.chunked(4).forEach { chunk ->
+            coroutineScope {
+                chunk.map { playlist ->
+                    async {
+                        try {
+                            val uri = playlist.externalUri?.takeIf { it.isNotBlank() }
+                                ?: return@async null
+                            val known = playlistCache[playlist.id] ?: playlist
+                            val fetched = spotifyGQLClient.playlist.fetchPlaylist(uri)
+                                ?.data?.playlistV2?.toMetadataPlaylist()
+                                ?: return@async null
+                            val merged = mergePlaylist(
+                                fetched = fetched,
+                                known = known,
+                                fallbackId = playlist.id,
+                                fallbackUri = uri,
+                            )
+                            rememberPlaylist(merged)
+                            playlist.id to merged
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: Exception) {
+                            println("[LibraryAPI] Playlist detail lookup failed for ${playlist.id}: ${e.message}")
+                            null
+                        }
+                    }
+                }.awaitAll().filterNotNull().forEach { (id, playlist) -> resolved[id] = playlist }
             }
         }
-        rememberPlaylist(playlist)
-        return playlist
+        if (resolved.isEmpty()) return items
+        return items.map { item -> resolved[item.id] ?: item }
     }
 
     override suspend fun getPlaylistTracks(
@@ -165,114 +239,112 @@ class RealMetadataPlaylistAPI(val spotifyGQLClient: SpotifyGQLClient) : Metadata
         )
         val rawItems = library.items
 
+        if (paging.offset == 0) librarySeenIds.clear()
         val items = mutableListOf<MetadataPlaylist>()
+
+        fun addPlaylist(mapped: MetadataPlaylist?) {
+            if (mapped == null) return
+            val normalized = if (mapped.id.isBlank()) {
+                mapped.copy(id = mapped.externalUri?.removePrefix("spotify:playlist:").orEmpty())
+            } else mapped
+            if (normalized.id.isBlank() || !librarySeenIds.add(normalized.id)) return
+            // Liked Songs (spotify:collection:tracks) is rendered by the host as its own
+            // dedicated card backed by savedTracks; exposing it as a playlist row duplicates
+            // the card and the row cannot be opened as a real playlist id.
+            if (normalized.id.startsWith("collection:") ||
+                normalized.externalUri?.startsWith("spotify:collection:") == true
+            ) return
+            rememberPlaylist(normalized)
+            items.add(normalized)
+        }
+
         rawItems.forEach { libItem ->
             when (val itemWrapper = libItem.item) {
                 is PlaylistResponseWrapper -> {
-                    val itemData = itemWrapper.data ?: run {
-                        println("[LibraryAPI] PlaylistResponseWrapper had no data; raw=${itemWrapper.toString().take(200)}")
+                    val itemData = itemWrapper.data
+                    if (itemData == null) {
+                        // The typed wrapper lost its data (or Spotify sent a null data body). The
+                        // wrapper still carries `_uri`; keep the row so detail enrichment can
+                        // restore title/cover instead of the playlist vanishing from the library.
+                        val uri = itemWrapper.wrapperUri.orEmpty()
+                        val id = uri.removePrefix("spotify:playlist:")
+                        println("[LibraryAPI] PlaylistResponseWrapper had no data (uri=$uri)")
+                        if (uri.startsWith("spotify:playlist:") && id.isNotBlank()) {
+                            addPlaylist(MetadataPlaylist(
+                                id = id,
+                                title = "",
+                                description = null,
+                                thumbnails = emptyList(),
+                                trackCount = 0,
+                                externalUri = uri,
+                                owner = null,
+                            ))
+                        }
                         return@forEach
                     }
-                    val uri = itemData.uri
+                    val uri = itemData.uri.takeIf { it.isNotBlank() }
+                        ?: itemWrapper.wrapperUri.orEmpty()
                     val id = uri.removePrefix("spotify:playlist:")
-                    val thumbnails = itemData.images?.items.orEmpty()
-                        .firstOrNull { !it.sources.isNullOrEmpty() }?.sources?.map {
-                            Thumbnail(
-                                it.url,
-                                it.width ?: 0,
-                                it.height ?: 0
-                            )
-                        }.orEmpty()
-                    val ownerName = itemData.ownerV2?.data?.username ?: itemData.ownerV2?.data?.name ?: ""
-                    val ownerUri = itemData.ownerV2?.data?.uri ?: ""
-                    if (itemData.name.isBlank()) {
-                        println("[LibraryAPI] Playlist wrapper without name (uri=$uri, raw=${itemWrapper.toString().take(200)})")
+                    if (id.isBlank()) {
+                        println("[LibraryAPI] Playlist wrapper without uri (name=${itemData.name})")
+                        return@forEach
                     }
-                    val mapped = MetadataPlaylist(
+                    val ownerData = itemData.ownerV2?.data
+                    val ownerName = ownerData?.username?.takeIf { it.isNotBlank() }
+                        ?: ownerData?.name.orEmpty()
+                    val ownerUri = ownerData?.uri.orEmpty()
+                    if (itemData.name.isBlank()) {
+                        println("[LibraryAPI] Playlist wrapper without name (uri=$uri)")
+                    }
+                    addPlaylist(MetadataPlaylist(
                         id = id,
                         title = itemData.name,
-                        description = null,
-                        thumbnails = thumbnails,
+                        description = cleanText(itemData.description),
+                        thumbnails = itemData.images.toThumbnails(),
                         trackCount = itemData.content?.totalCount ?: 0,
                         externalUri = uri,
-                        owner = if (ownerUri.isNotBlank() || ownerName.isNotBlank()) MetadataUser(
+                        owner = if (ownerData != null && (ownerUri.isNotBlank() || ownerName.isNotBlank())) MetadataUser(
                             id = ownerName.ifBlank { ownerUri.removePrefix("spotify:user:") },
                             username = ownerName,
-                            displayName = ownerName,
-                            thumbnails = itemData.ownerV2?.data?.avatar?.sources?.map {
-                                Thumbnail(
-                                    it.url,
-                                    it.width ?: 0,
-                                    it.height ?: 0
-                                )
-                            }.orEmpty(),
+                            displayName = ownerData.name.ifBlank { ownerName },
+                            thumbnails = ownerData.avatar?.sources.orEmpty().toThumbnails(),
                             externalUri = ownerUri,
                         ) else null,
-                    )
-                    rememberPlaylist(mapped)
-                    items.add(mapped)
+                    ))
                 }
 
-                // Liked Songs is a pseudo-playlist (spotify:collection:tracks), not a real playlist,
-                // so it has no PlaylistResponseWrapper and used to be dropped from the list.
-                is LibraryPseudoPlaylistResponseWrapper -> {
-                    val itemData = itemWrapper.data ?: return@forEach
-                    val uri = itemData.uri.ifEmpty { itemWrapper.uri.orEmpty() }
-                    val id = uri.removePrefix("spotify:playlist:")
-                    val thumbnails = itemData.image?.sources?.map {
-                        Thumbnail(
-                            it.url,
-                            it.width ?: 0,
-                            it.height ?: 0
-                        )
-                    }.orEmpty()
-                    val mapped = MetadataPlaylist(
-                        id = id,
-                        title = itemData.name,
-                        description = null,
-                        thumbnails = thumbnails,
-                        trackCount = itemData.count,
-                        externalUri = uri,
-                        owner = null,
-                    )
-                    rememberPlaylist(mapped)
-                    items.add(mapped)
-                }
+                // Liked Songs is a pseudo-playlist (spotify:collection:tracks), not a real
+                // playlist. The host renders it as a dedicated LikedTracksCard (backed by
+                // metadataTrackAPI.savedTracks), so intentionally skip it here.
+                is LibraryPseudoPlaylistResponseWrapper -> Unit
 
                 // Newer Spotify library payloads wrap saved playlists in an Entity/List
                 // wrapper, and an unfamiliar wrapper can still carry a plain playlist. Recover
-                // it from the raw JSON instead of dropping the row.
-                is EntityResponseWrapper -> {
-                    itemWrapper.toBrowseItems()
-                        .filterIsInstance<MetadataBrowseItem.Playlist>()
-                        .firstOrNull()?.data?.let { rememberPlaylist(it); items.add(it) }
-                        ?: println("[LibraryAPI] EntityResponseWrapper had no playlist: ${itemWrapper.wrapperUri}")
-                }
-
-                is UnknownTypeResponseWrapper -> {
-                    val recovered = itemWrapper.raw?.let { rawJsonToMetadataPlaylist(it) }
+                // it from the wrapper/raw JSON instead of silently dropping the row.
+                else -> {
+                    val recovered = itemWrapper?.toBrowseItems()
+                        ?.filterIsInstance<MetadataBrowseItem.Playlist>()
+                        ?.firstOrNull()?.data
+                        ?: (itemWrapper as? UnknownTypeResponseWrapper)?.raw?.let { rawJsonToMetadataPlaylist(it) }
                     if (recovered != null) {
-                        rememberPlaylist(recovered)
-                        items.add(recovered)
-                    } else {
-                        println("[LibraryAPI] Unmapped library item ${itemWrapper.__typename}: ${itemWrapper.raw?.toString()?.take(300)}")
+                        addPlaylist(recovered)
+                    } else if (itemWrapper != null) {
+                        println("[LibraryAPI] Unmapped library item ${itemWrapper.__typename}" +
+                            ((itemWrapper as? UnknownTypeResponseWrapper)?.raw?.let { ": ${it.toString().take(300)}" } ?: ""))
                     }
                 }
-
-                else -> Unit
             }
         }
 
         // Append Daily Mixes on the first page if the library payload didn't include them.
         if (paging.offset == 0) {
-            val existingIds = items.map { it.id }.toMutableSet()
-            fetchDailyMixes().forEach { mix ->
-                rememberPlaylist(mix)
-                if (existingIds.add(mix.id)) items.add(mix)
-            }
+            fetchDailyMixes().forEach { mix -> addPlaylist(mix) }
         }
 
-        println("[LibraryAPI] savedPlaylists page offset=${paging.offset} raw=${rawItems.size} mapped=${items.size} total=${library.totalCount}")
+        // Fill missing artwork/title from the playlist detail endpoint before returning the page.
+        val enriched = enrichPlaylists(items).filter { it.title.isNotBlank() }
+
+        println("[LibraryAPI] savedPlaylists page offset=${paging.offset} raw=${rawItems.size} mapped=${enriched.size} total=${library.totalCount}")
 
         // Paginate on the raw server page size: unmapped entries (e.g. Liked Songs) must not
         // shorten the page, or `items.size < limit` ends pagination after the first page and
@@ -288,7 +360,7 @@ class RealMetadataPlaylistAPI(val spotifyGQLClient: SpotifyGQLClient) : Metadata
         }
 
         return PaginationResult(
-            items = items,
+            items = enriched,
             totalCount = library.totalCount,
             nextPagination = nextPagination,
         )
@@ -409,31 +481,22 @@ class RealMetadataPlaylistAPI(val spotifyGQLClient: SpotifyGQLClient) : Metadata
 
     private fun Playlist.toMetadataPlaylist(): MetadataPlaylist {
         // Some playlist payloads (notably older / sparse ones) have no `ownerV2` or only an
-        // image on the second slot; take the first image that actually has sources and omit
-        // blank owner links so rows keep a presentable title + artwork.
-        val thumbs = images?.items.orEmpty()
-            .firstOrNull { !it.sources.isNullOrEmpty() }?.sources?.map {
-                Thumbnail(it.url, it.width ?: 0, it.height ?: 0)
-            }.orEmpty()
+        // image on a later slot; take the first image that actually has a non-blank source and
+        // omit blank owner links so rows keep a presentable title + artwork.
         return MetadataPlaylist(
             id = uri.removePrefix("spotify:playlist:"),
             title = name,
-            description = description,
-            thumbnails = thumbs,
+            description = cleanText(description),
+            thumbnails = images.toThumbnails(),
             trackCount = content?.totalCount ?: 0,
             externalUri = uri,
             owner = ownerV2?.data?.let { owner ->
+                val username = owner.username.ifBlank { owner.name }
                 MetadataUser(
-                    id = owner.username,
-                    username = owner.username,
-                    displayName = owner.name,
-                    thumbnails = owner.avatar?.sources?.map {
-                        Thumbnail(
-                            it.url,
-                            it.width ?: 0,
-                            it.height ?: 0
-                        )
-                    }.orEmpty(),
+                    id = username.ifBlank { owner.uri.removePrefix("spotify:user:") },
+                    username = username,
+                    displayName = owner.name.ifBlank { username },
+                    thumbnails = owner.avatar?.sources.orEmpty().toThumbnails(),
                     externalUri = owner.uri,
                 )
             },

@@ -339,6 +339,7 @@ data class ArtistRef(
 @SerialName("PlaylistResponseWrapper")
 data class PlaylistResponseWrapper(
     override val __typename: String = "PlaylistResponseWrapper",
+    @SerialName("_uri") val wrapperUri: String? = null,
     val data: Playlist? = null,
 ) : ResponseWrapper
 
