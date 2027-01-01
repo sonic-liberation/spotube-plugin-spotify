@@ -98,7 +98,15 @@ data class LibrarySavedTracksResponse(
 
     @Serializable
     data class Me(
-        val library: UserLibraryTrackPage
+        val library: UserLibraryTracks? = null,
+    )
+
+    // fetchLibraryTracks wraps the page one level deeper: data.me.library.tracks.
+    // Modelling `library` as the page itself made kotlinx.serialization ignore `tracks`
+    // and silently yield an empty UserLibraryTrackPage (totalCount = 0).
+    @Serializable
+    data class UserLibraryTracks(
+        val tracks: UserLibraryTrackPage? = null,
     )
 }
 

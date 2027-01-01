@@ -28,23 +28,10 @@ import org.spotube.plugin_interfaces.plugin_apis.metadata.browse.MetadataBrowseI
 import org.spotube.plugin_interfaces.plugin_apis.metadata.browse.MetadataBrowseSection
 import org.spotube.plugin_interfaces.plugin_apis.metadata.common.PaginationResult
 import org.spotube.plugin_interfaces.plugin_apis.metadata.common.PaginationStrategy
-import org.spotube.plugin_interfaces.plugin_apis.metadata.common.Thumbnail
-import org.spotube.plugin_interfaces.plugin_apis.metadata.playlist.MetadataPlaylist
-import org.spotube.plugin_interfaces.plugin_apis.metadata.track.MetadataTrack
-import org.spotube.plugin_interfaces.plugin_apis.metadata.user.MetadataUser
-import io.github.sonic_liberation.spotify_gql_client.gql.AlbumResponseWrapper
-import io.github.sonic_liberation.spotify_gql_client.gql.ArtistResponseWrapper
-import io.github.sonic_liberation.spotify_gql_client.gql.BrowseGenericSectionData
 import io.github.sonic_liberation.spotify_gql_client.gql.BrowseSectionContainerWrapper
-import io.github.sonic_liberation.spotify_gql_client.gql.BrowseSectionItem
-import io.github.sonic_liberation.spotify_gql_client.gql.HomeGenericSectionData
-import io.github.sonic_liberation.spotify_gql_client.gql.HomeRecentlyPlayedSectionData
 import io.github.sonic_liberation.spotify_gql_client.gql.HomeSectionItem
-import io.github.sonic_liberation.spotify_gql_client.gql.PlaylistResponseWrapper
-import io.github.sonic_liberation.spotify_gql_client.gql.ResponseWrapper
 import io.github.sonic_liberation.spotify_gql_client.gql.SpotifyGQLClient
 import io.github.sonic_liberation.spotify_gql_client.gql.SpotifyGQLBaseClient
-import io.github.sonic_liberation.spotify_gql_client.gql.TrackResponseWrapper
 
 class RealMetadataBrowseAPI(val spotifyGQLClient: SpotifyGQLClient) : MetadataBrowseAPI {
     private val spToken: String
@@ -64,7 +51,7 @@ class RealMetadataBrowseAPI(val spotifyGQLClient: SpotifyGQLClient) : MetadataBr
         val response = spotifyGQLClient.browse.releases() ?: return emptyList()
 
         val feed = response.data?.whatsNewFeedItems
-        return feed?.items?.mapNotNull { it.content.toBrowseItem() } ?: emptyList()
+        return feed?.items?.flatMap { it.content.toBrowseItems() } ?: emptyList()
     }
 
     override suspend fun genres(): List<MetadataBrowseGenre> {
@@ -113,11 +100,11 @@ class RealMetadataBrowseAPI(val spotifyGQLClient: SpotifyGQLClient) : MetadataBr
 
         val sections = response.data.browse.sections?.items ?: return PaginationResult(emptyList(), 0, null)
         val items = sections.mapNotNull { section ->
-            val title = (section.data as? BrowseGenericSectionData)?.title?.transformedLabel ?: return@mapNotNull null
-            val sectionItems = section.sectionItems?.items?.mapNotNull { it.toBrowseItem() } ?: emptyList()
+            val title = section.data?.title?.transformedLabel ?: return@mapNotNull null
+            val sectionItems = section.sectionItems?.items?.flatMap { it.toBrowseItems() } ?: emptyList()
             MetadataBrowseSection(
                 title = title,
-                description = null,
+                description = cleanDescription(section.data?.subtitle?.transformedLabel),
                 items = sectionItems,
                 moreLink = section.uri,
             )
@@ -152,7 +139,7 @@ class RealMetadataBrowseAPI(val spotifyGQLClient: SpotifyGQLClient) : MetadataBr
         val targetSection = sections.firstOrNull { it.uri == sectionId }
             ?: return PaginationResult(emptyList(), 0, null)
 
-        val contentItems = targetSection.sectionItems?.items?.mapNotNull { it.toBrowseItem() } ?: emptyList()
+        val contentItems = targetSection.sectionItems?.items?.flatMap { it.toBrowseItems() } ?: emptyList()
         val paginatedItems = contentItems.drop(paging.offset).take(paging.limit)
 
         return PaginationResult(
@@ -175,11 +162,48 @@ class RealMetadataBrowseAPI(val spotifyGQLClient: SpotifyGQLClient) : MetadataBr
             0,
             null
         )
-        val items = sections.mapNotNull { it.toBrowseSection() }
+        val allSections = sections.mapNotNull { it.toBrowseSection() }
+        println("Home feed sections: " + sections.joinToString { s ->
+            (s.data?.__typename ?: "?") + ":" + (s.data?.title?.transformedLabel ?: "-") + "(" +
+                (s.sectionItems?.items?.size ?: 0) + ")"
+        })
+
+        // Drop every "Made For You" shelf from Home. Spotify names the shelf after the account
+        // ("Made For You", "Made For <name>"), and it is usually where the Daily Mixes live - the
+        // user explicitly does not want those rows on Home, so filter them out (by title prefix)
+        // before returning. Other shelves/kinds keep rendering as before.
+        fun isMadeForYouSection(section: MetadataBrowseSection): Boolean {
+            val key = section.title
+                .replace(HTML_REGEX, "")
+                .replace(Regex("\\s+"), " ")
+                .trim()
+                .lowercase()
+            if (key.startsWith("made for you")) return true
+            // A localised shelf is only removed when it actually holds Daily Mix / Discover Weekly
+            // mixes (set below), so an unrelated editorial row is never dropped.
+            // Localised shelves: "Für dich gemacht" (de), "Pour vous" (fr), "Para ti" (es),
+            // "Para você" (pt), "Для вас" (ru) etc. Only treat them as the Made For You row if
+            // the row actually contains Daily Mix playlists (so a normal editorial shelf is safe).
+            val looksLikeMadeFor = key.contains("für dich") || key.contains("pour vous") ||
+                key.startsWith("para ti") || key.startsWith("para você") || key.startsWith("para voce") ||
+                key.startsWith("для вас") || key.startsWith("per te") || key.startsWith("voor jou") ||
+                key.startsWith("senin için")
+            if (!looksLikeMadeFor) return false
+            return section.items.any { item ->
+                val p = (item as? MetadataBrowseItem.Playlist)?.data ?: return@any false
+                p.title.startsWith("Daily Mix", ignoreCase = true) ||
+                    p.title.equals("Discover Weekly", ignoreCase = true)
+            }
+        }
+
+        val items = allSections.filterNot(::isMadeForYouSection)
+        if (items.size != allSections.size) {
+            println("Home feed: removed ${allSections.size - items.size} Made For You section(s)")
+        }
 
         return PaginationResult(
             items = items,
-            totalCount = sections.size,
+            totalCount = items.size,
             nextPagination = null,
         )
     }
@@ -204,32 +228,31 @@ class RealMetadataBrowseAPI(val spotifyGQLClient: SpotifyGQLClient) : MetadataBr
             ?: return PaginationResult(emptyList(), 0, null)
 
         val contentItems =
-            firstSection.sectionItems?.items?.mapNotNull { it.content?.toBrowseItem() }.orEmpty()
-        val totalCount = contentItems.size
+            firstSection.sectionItems?.items?.flatMap { it.toBrowseItems() }.orEmpty()
+        val rawCount = firstSection.sectionItems?.items?.size ?: 0
+        val totalCount = firstSection.sectionItems?.totalCount?.takeIf { it > 0 } ?: rawCount
+        val fetched = paging.offset + rawCount
+        val nextPagination = when {
+            rawCount == 0 -> null
+            totalCount > 0 && fetched < totalCount -> PaginationStrategy.Offset(offset = fetched, limit = paging.limit)
+            totalCount <= 0 && rawCount >= paging.limit -> PaginationStrategy.Offset(offset = fetched, limit = paging.limit)
+            else -> null
+        }
 
         return PaginationResult(
             items = contentItems,
             totalCount = totalCount,
-            nextPagination = paging.nextOffset(contentItems.size),
+            nextPagination = nextPagination,
         )
     }
 
     private fun HomeSectionItem.toBrowseSection(): MetadataBrowseSection? {
-        val titleText = when (data) {
-            is HomeGenericSectionData -> (data as HomeGenericSectionData).title?.transformedLabel
-                ?: return null
-
-            is HomeRecentlyPlayedSectionData -> (data as HomeRecentlyPlayedSectionData).title?.transformedLabel
-                ?: return null
-
-            else -> return null
-        }
-        val subtitleText = when (data) {
-            is HomeGenericSectionData -> (data as HomeGenericSectionData).subtitle?.transformedLabel
-            is HomeRecentlyPlayedSectionData -> (data as HomeRecentlyPlayedSectionData).subtitle?.transformedLabel
-            else -> null
-        }
-        val contentItems = sectionItems?.items?.mapNotNull { it.content?.toBrowseItem() }.orEmpty()
+        // Every section type gets a title from its own data; an unknown template still has a
+        // title + items we can render, so don't drop the whole section (that silently hid
+        // whole shelves, e.g. mix rows, whenever Spotify added a new home section type).
+        val titleText = data?.title?.transformedLabel ?: return null
+        val subtitleText = data?.subtitle?.transformedLabel
+        val contentItems = sectionItems?.items?.flatMap { it.toBrowseItems() }.orEmpty()
 
         return MetadataBrowseSection(
             title = titleText,
@@ -237,164 +260,5 @@ class RealMetadataBrowseAPI(val spotifyGQLClient: SpotifyGQLClient) : MetadataBr
             items = contentItems,
             moreLink = uri,
         )
-    }
-
-    private fun ResponseWrapper.toBrowseItem(): MetadataBrowseItem? {
-        return when (this) {
-            is AlbumResponseWrapper -> {
-                val uri = data?.uri ?: return null
-                val name = data?.name ?: return null
-                val thumbnails =
-                    data?.coverArt?.sources?.map {
-                        Thumbnail(
-                            it.url,
-                            it.width ?: 0,
-                            it.height ?: 0
-                        )
-                    }
-                        .orEmpty()
-
-                MetadataBrowseItem.Album(
-                    MetadataAlbum.Basic(
-                        id = uri.removePrefix("spotify:album:"),
-                        title = name,
-                        description = cleanDescription(data?.description),
-                        thumbnails = thumbnails,
-                        albumType = MetadataAlbumType.Album,
-                        artists = data?.artists?.items?.mapNotNull {
-                            MetadataArtist.Basic(
-                                id = it.uri.removePrefix("spotify:artist:"),
-                                name = it.profile?.name ?: return@mapNotNull null,
-                                thumbnails = emptyList(),
-                                externalUri = it.uri,
-                            )
-                        } ?: emptyList(),
-                        externalUri = uri,
-                    )
-                )
-            }
-
-            is PlaylistResponseWrapper -> {
-                val uri = data?.uri ?: return null
-                val name = data?.name ?: return null
-                val thumbnails =
-                    data?.images?.items?.firstOrNull()?.sources?.map {
-                        Thumbnail(
-                            it.url,
-                            it.width ?: 0,
-                            it.height ?: 0
-                        )
-                    }
-                        .orEmpty()
-
-                MetadataBrowseItem.Playlist(
-                    MetadataPlaylist(
-                        id = uri.removePrefix("spotify:playlist:"),
-                        title = name,
-                        description = cleanDescription(data?.description),
-                        thumbnails = thumbnails,
-                        trackCount = data?.content?.totalCount ?: 0,
-                        externalUri = uri,
-                        owner = if (data?.ownerV2 != null) MetadataUser(
-                            id = data?.ownerV2?.data?.uri?.removePrefix("spotify:user:") ?: "",
-                            username = data?.ownerV2?.data?.username ?: "",
-                            displayName = data?.ownerV2?.data?.name ?: "",
-                            thumbnails = data?.ownerV2?.data?.avatar?.sources?.map {
-                                Thumbnail(
-                                    it.url,
-                                    it.width ?: 0,
-                                    it.height ?: 0
-                                )
-                            }.orEmpty(),
-                            externalUri = data?.ownerV2?.data?.uri ?: "",
-                        ) else null,
-                    )
-                )
-            }
-
-            is ArtistResponseWrapper -> {
-                val uri = data?.uri ?: return null
-                val name = data?.profile?.name ?: return null
-                val thumbnails =
-                    data?.visuals?.avatarImage?.sources?.map {
-                        Thumbnail(
-                            it.url,
-                            it.width ?: 0,
-                            it.height ?: 0
-                        )
-                    }
-                        .orEmpty()
-
-                MetadataBrowseItem.Artist(
-                    MetadataArtist.Basic(
-                        id = uri.removePrefix("spotify:artist:"),
-                        name = name,
-                        thumbnails = thumbnails,
-                        externalUri = uri,
-                    )
-                )
-            }
-
-            is TrackResponseWrapper -> {
-                val uri = data?.uri ?: return null
-                val name = data?.name ?: return null
-                val thumbnails =
-                    data?.albumOfTrack?.coverArt?.sources?.map {
-                        Thumbnail(
-                            it.url,
-                            it.width ?: 0,
-                            it.height ?: 0
-                        )
-                    }
-                        .orEmpty()
-                val albumUri = data?.albumOfTrack?.uri ?: return null
-                val albumName = data?.albumOfTrack?.name ?: return null
-
-                MetadataBrowseItem.Track(
-                    MetadataTrack(
-                        id = uri.removePrefix("spotify:track:"),
-                        title = name,
-                        artists = data?.artists?.items?.mapNotNull { artist ->
-                            val artistUri = artist.uri
-                            val artistName = artist.profile?.name ?: return@mapNotNull null
-
-                            MetadataArtist.Basic(
-                                id = artistUri.removePrefix("spotify:artist:"),
-                                name = artistName,
-                                thumbnails = emptyList(),
-                                externalUri = artistUri,
-                            )
-                        }.orEmpty(),
-                        album = MetadataAlbum.Detailed(
-                            id = albumUri.removePrefix("spotify:album:"),
-                            title = albumName,
-                            description = null,
-                            thumbnails = thumbnails,
-                            albumType = MetadataAlbumType.Album,
-                            artists = emptyList(),
-                            externalUri = albumUri,
-                            trackCount = data?.albumOfTrack?.tracks?.totalCount ?: 0,
-                            genres = emptyList(),
-                            releaseDate = data?.albumOfTrack?.date?.isoString
-                        ),
-                        externalUri = uri,
-                        explicit = data?.contentRating?.label == "EXPLICIT",
-                        isrcCode = null,
-                        discNumber = data?.discNumber ?: 1,
-                        durationMs = data?.duration?.totalMilliseconds
-                            ?: data?.trackDuration?.totalMilliseconds ?: 0,
-                        popularity = null,
-                        trackNumber = data?.trackNumber ?: 0,
-                        thumbnails = null,
-                    )
-                )
-            }
-
-            else -> null
-        }
-    }
-
-    private fun BrowseSectionItem.toBrowseItem(): MetadataBrowseItem? {
-        return content?.toBrowseItem()
     }
 }

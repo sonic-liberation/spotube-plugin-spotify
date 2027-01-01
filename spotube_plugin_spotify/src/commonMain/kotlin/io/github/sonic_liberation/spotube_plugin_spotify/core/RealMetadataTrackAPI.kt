@@ -29,9 +29,7 @@ import org.spotube.plugin_interfaces.plugin_apis.metadata.track.MetadataTrack
 import org.spotube.plugin_interfaces.plugin_apis.metadata.track.MetadataTrackAPI
 import io.github.sonic_liberation.spotify_gql_client.gql.SpotifyGQLClient
 import io.github.sonic_liberation.spotify_gql_client.gql.UserLibraryTrackResponse
-import io.github.sonic_liberation.spotify_gql_client.gql.tracks.AlbumOfTrackUnion
 import io.github.sonic_liberation.spotify_gql_client.gql.tracks.GetTrackResponse
-import io.github.sonic_liberation.spotify_gql_client.gql.tracks.TrackUnion
 
 class RealMetadataTrackAPI(val spotifyGQLClient: SpotifyGQLClient) : MetadataTrackAPI {
     override suspend fun getTrack(id: String): MetadataTrack {
@@ -43,27 +41,31 @@ class RealMetadataTrackAPI(val spotifyGQLClient: SpotifyGQLClient) : MetadataTra
 
     override suspend fun savedTracks(pagination: PaginationStrategy?): PaginationResult<MetadataTrack> {
         val paging = pagination.getOffsetOrDefault()
-        val response = spotifyGQLClient.playlist.fetchPlaylist(
-            uri = "spotify:playlist:37i9dQZF1F5p3rmiWPIYgZ",
+        val response = spotifyGQLClient.library.savedTracks(
             offset = paging.offset,
             limit = paging.limit,
         ) ?: return PaginationResult(emptyList(), 0, null)
 
-        val playlist = response.data.playlistV2
-        val items =
-            playlist.content?.items?.mapNotNull {
-                it.itemV2?.takeIf { itemV2 ->
-                    // Some items in the playlist can be episodes or other non-track items, we need to filter them out
-                    itemV2.__typename == "TrackResponseWrapper" && itemV2.data != null
-                            && itemV2.data?.__typename == "Track"
-                }?.data?.toMetadataTrack()
-            }.orEmpty()
-        val totalCount = playlist.content?.totalCount ?: 0
+        val library = response.data.me.library?.tracks ?: return PaginationResult(emptyList(), 0, null)
+        val pageItems = library.items
+        // Some library entries can be missing track data (local/unavailable tracks); filter them
+        // out, but paginate on the raw server page so filtered entries don't stall the next offset.
+        val items = pageItems.mapNotNull { it.toMetadataTrack() }
+        val totalCount = library.totalCount
+        val fetched = paging.offset + pageItems.size
+        val nextPagination = when {
+            pageItems.isEmpty() -> null
+            totalCount > 0 -> if (fetched < totalCount) {
+                PaginationStrategy.Offset(offset = fetched, limit = paging.limit)
+            } else null
+            pageItems.size >= paging.limit -> PaginationStrategy.Offset(offset = fetched, limit = paging.limit)
+            else -> null
+        }
 
         return PaginationResult(
             items = items,
             totalCount = totalCount,
-            nextPagination = paging.nextOffset(items.size),
+            nextPagination = nextPagination,
         )
     }
 
@@ -107,102 +109,86 @@ class RealMetadataTrackAPI(val spotifyGQLClient: SpotifyGQLClient) : MetadataTra
     private fun UserLibraryTrackResponse.toMetadataTrack(): MetadataTrack? {
         val trackWrapper = track ?: return null
         val trackData = trackWrapper.data ?: return null
-        val uri = trackData.uri
-        val id = uri.removePrefix("spotify:track:")
-        val albumUri = trackData.albumOfTrack?.uri ?: ""
-        val albumId = albumUri.removePrefix("spotify:album:")
-        val artistItems = trackData.artists?.items.orEmpty()
-        val artists = artistItems.map {
-            MetadataArtist.Basic(
-                id = it.uri.removePrefix("spotify:artist:"),
-                name = it.profile?.name ?: "",
-                thumbnails = emptyList(),
-                externalUri = it.uri,
-            )
-        }
-
-        return MetadataTrack(
-            id = id,
-            title = trackData.name,
-            durationMs = trackData.duration?.totalMilliseconds ?: 0,
+        // fetchLibraryTracks puts the URI on the wrapper (`track._uri`), not inside
+        // `track.data` (which has no `uri` field). Reading trackData.uri gave "" and
+        // filtered out every liked track even though totalCount was correct.
+        val uri = listOfNotNull(
+            trackWrapper.uri,
+            trackData.uri.takeIf { it.isNotEmpty() },
+            trackData.id?.let { "spotify:track:$it" },
+        ).firstOrNull { it.startsWith("spotify:track:") } ?: return null
+        return buildMetadataTrack(
+            uri = uri,
+            name = trackData.name,
+            duration = trackData.duration,
             trackNumber = trackData.trackNumber,
             discNumber = trackData.discNumber,
-            artists = artists,
-            album = MetadataAlbum.Detailed(
-                id = albumId,
-                title = trackData.albumOfTrack?.name ?: "",
-                description = null,
-                thumbnails = trackData.albumOfTrack?.coverArt?.sources?.map { s ->
-                    Thumbnail(
-                        s.url,
-                        s.width ?: 0,
-                        s.height ?: 0
-                    )
-                }.orEmpty(),
-                albumType = MetadataAlbumType.Album,
-                artists = emptyList(),
-                externalUri = albumUri,
-                releaseDate = null,
-                genres = emptyList(),
-                trackCount = 0,
-            ),
-            explicit = trackData.contentRating?.label?.let { it != "NONE" },
-            popularity = null,
-            isrcCode = null,
-            externalUri = uri,
-            thumbnails = null,
+            artists = trackData.artists,
+            albumOfTrack = trackData.albumOfTrack,
+            contentRating = trackData.contentRating,
         )
     }
 
     private fun GetTrackResponse.toMetadataTrack(): MetadataTrack {
         val track = data.trackUnion
+        val album = track.albumOfTrack
+        val albumArtists = album.artists?.items ?: track.artists?.items.orEmpty()
+        // getTrack can return an empty firstArtist and no artists at all; when that happens fall
+        // back to the album credits (or drop the credits) instead of emitting a blank artist row.
+        val artistItems = buildList {
+            for (a in track.firstArtist?.items.orEmpty()) {
+                val uri = a.uri
+                val label = a.profile?.name
+                if (!uri.isNullOrBlank() && !label.isNullOrBlank()) {
+                    add(MetadataArtist.Basic(uri.removePrefix("spotify:artist:"), label, emptyList(), uri))
+                }
+            }
+            if (isEmpty()) {
+                for (a in albumArtists) {
+                    val uri = a.uri
+                    val label = a.profile?.name
+                    if (!uri.isNullOrBlank() && !label.isNullOrBlank()) {
+                        add(MetadataArtist.Basic(uri.removePrefix("spotify:artist:"), label, emptyList(), uri))
+                    }
+                }
+            }
+        }
+        val albumModels = albumArtists.mapNotNull { a ->
+            val uri = a.uri
+            val label = a.profile?.name
+            if (!uri.isNullOrBlank() && !label.isNullOrBlank()) {
+                MetadataArtist.Basic(uri.removePrefix("spotify:artist:"), label, emptyList(), uri)
+            } else null
+        }
+        val thumbnails = album.coverArt?.sources?.map { Thumbnail(it.url, it.width ?: 0, it.height ?: 0) }.orEmpty()
         return MetadataTrack(
             id = track.id,
             title = track.name,
             durationMs = track.duration.totalMilliseconds,
             trackNumber = track.trackNumber,
             discNumber = track.discNumber,
-            artists = track.toArtists(),
-            album = track.albumOfTrack.toMetadataAlbum(),
-            explicit = track.contentRating.label.let { it != "NONE" },
+            artists = artistItems,
+            album = MetadataAlbum.Detailed(
+                id = album.id,
+                title = album.name,
+                description = null,
+                thumbnails = thumbnails,
+                albumType = when (album.type.uppercase()) {
+                    "SINGLE" -> MetadataAlbumType.Single
+                    "COMPILATION" -> MetadataAlbumType.Collection
+                    else -> MetadataAlbumType.Album
+                },
+                artists = albumModels,
+                externalUri = album.uri,
+                releaseDate = album.date?.isoString,
+                genres = emptyList(),
+                trackCount = album.tracks?.totalCount ?: 0,
+            ),
+            explicit = track.contentRating.label.let { it != "NONE" && it != "" },
             popularity = track.playcount?.toIntOrNull(),
             isrcCode = null,
             externalUri = track.uri,
-            thumbnails = null,
-        )
-    }
-
-    private fun TrackUnion.toArtists(): List<MetadataArtist.Basic> {
-        val items = firstArtist?.items.orEmpty()
-        return items.mapNotNull { item ->
-            val uri = item.uri ?: return@mapNotNull null
-            val id = uri.removePrefix("spotify:artist:")
-            MetadataArtist.Basic(
-                id = id,
-                name = item.profile?.name ?: "",
-                thumbnails = emptyList(),
-                externalUri = uri,
-            )
-        }
-    }
-
-    private fun AlbumOfTrackUnion.toMetadataAlbum(): MetadataAlbum.Detailed {
-        return MetadataAlbum.Detailed(
-            id = id,
-            title = name,
-            description = null,
-            thumbnails = coverArt?.sources?.map { Thumbnail(it.url, it.width ?: 0, it.height ?: 0) }
-                .orEmpty(),
-            albumType = when (type.uppercase()) {
-                "SINGLE" -> MetadataAlbumType.Single
-                "COMPILATION" -> MetadataAlbumType.Collection
-                else -> MetadataAlbumType.Album
-            },
-            artists = emptyList(),
-            externalUri = uri,
-            releaseDate = date?.isoString,
-            genres = emptyList(),
-            trackCount = tracks?.totalCount ?: 0,
+            thumbnails = thumbnails,
         )
     }
 

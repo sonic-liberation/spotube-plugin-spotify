@@ -112,7 +112,9 @@ class RealCoreAPI(
 
     private suspend fun restoreSession() {
         val credentialsRaw = storage.getString("credentials") ?: return
-        val credentials = json.decodeFromString<CredentialsFromCookieResult>(credentialsRaw)
+        val credentials = runCatching {
+            json.decodeFromString<CredentialsFromCookieResult>(credentialsRaw)
+        }.getOrNull() ?: return
         SpotifyGQLBaseClient.credentials = credentials
 
         // The stored access token may already be expired (or about to expire) if the app
@@ -124,6 +126,8 @@ class RealCoreAPI(
                 storeSession(credentialsFromCookie(credentials.cookies))
             } catch (e: Throwable) {
                 console.log("[RealCoreAPI.restoreSession] Failed to refresh expired session: ${e.message}")
+                // Credentials may be stale/not yet expired; make sure the GQL client has them.
+                SpotifyGQLBaseClient.credentials = credentials
             }
         }
 
@@ -143,6 +147,7 @@ class RealCoreAPI(
         // and another from login()), each recursing on its own and hammering the token endpoint.
         refreshJob?.cancel()
         refreshJob = scope.launch {
+            while (true) {
             val expiration = SpotifyGQLBaseClient.credentials?.expiration
             val cookies = SpotifyGQLBaseClient.credentials?.cookies
 
@@ -162,6 +167,11 @@ class RealCoreAPI(
 
             delay(timeMillis = delayMillis)
 
+            // Manual refresh (login / updateSession) may have replaced the credentials while we
+            // slept; then just loop and wait for the new expiry instead of refreshing again.
+            val currentExpiration = SpotifyGQLBaseClient.credentials?.expiration
+            if (currentExpiration != null && currentExpiration > expiration) continue
+
             try {
                 storeSession(credentialsFromCookie(cookies))
             } catch (e: Throwable) {
@@ -170,8 +180,7 @@ class RealCoreAPI(
                 console.log("[RealCoreAPI.scheduleForRefresh] Failed to refresh session: ${e.message}")
                 delay(timeMillis = MIN_REFRESH_DELAY_MILLIS)
             }
-
-            scheduleForRefresh()
+            }
         }
     }
 
@@ -239,7 +248,7 @@ class RealCoreAPI(
                 append("Cookie", spDc)
             }
         }.let { it ->
-            if (it.statusCode != 200) {
+            if (it.statusCode !in 200..299) {
                 throw Exception("Failed to get token: ${it.statusCode} - ${it.bodyAsText()}")
             }
             val body = it.body<SpotifyTokenResponse>()
@@ -321,11 +330,15 @@ class RealCoreAPI(
                 val hasMatch = exp.matches(safeUrl)
 
                 if (hasMatch) {
-                    val cookies = webView.getCookies("https://spotify.com")
-                    storeSession(credentialsFromCookie(cookies))
-                    webView.exitWebView()
-                    loggedInStateFlow.value = true
-                    scheduleForRefresh()
+                    try {
+                        val cookies = webView.getCookies("https://spotify.com")
+                        storeSession(credentialsFromCookie(cookies))
+                        webView.exitWebView()
+                        loggedInStateFlow.value = true
+                        scheduleForRefresh()
+                    } catch (e: Throwable) {
+                        console.log("[RealCoreAPI.login] Failed to exchange cookies: ${e.message}")
+                    }
                 }
             }.launchIn(scope)
 
@@ -337,5 +350,20 @@ class RealCoreAPI(
         SpotifyGQLBaseClient.credentials = null
         storage.remove("credentials")
         loggedInStateFlow.value = false
+    }
+
+    // Refresh the Spotify access token right now (e.g. after a 401 on a long-lived session).
+    suspend fun refreshSession() {
+        val cookies = SpotifyGQLBaseClient.credentials?.cookies.orEmpty()
+        if (cookies.isEmpty()) {
+            throw Exception("No saved session cookies to refresh")
+        }
+        try {
+            storeSession(credentialsFromCookie(cookies))
+            scheduleForRefresh()
+        } catch (e: Throwable) {
+            console.log("[RealCoreAPI.refreshSession] Failed to refresh session: ${e.message}")
+            throw e
+        }
     }
 }

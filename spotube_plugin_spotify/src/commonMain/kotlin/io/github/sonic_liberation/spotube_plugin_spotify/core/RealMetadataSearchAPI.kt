@@ -218,54 +218,26 @@ class RealMetadataSearchAPI(val spotifyGQLClient: SpotifyGQLClient) : MetadataSe
     }
 
     private fun TrackResponseWrapper.toSearchTrack(): MetadataTrack {
-        return MetadataTrack(
-            id = data?.uri?.removePrefix("spotify:track:") ?: "",
-            title = data?.name ?: "",
-            durationMs = data?.duration?.totalMilliseconds ?: data?.trackDuration?.totalMilliseconds
-            ?: 0,
-            trackNumber = data?.trackNumber ?: 0,
-            discNumber = data?.discNumber ?: 0,
-            artists = data?.artists?.items?.map { artist ->
-                MetadataArtist.Basic(
-                    id = artist.uri.removePrefix("spotify:artist:"),
-                    name = artist.profile?.name ?: "",
-                    thumbnails = emptyList(),
-                    externalUri = artist.uri,
-                )
-            }.orEmpty(),
-            album = MetadataAlbum.Detailed(
-                id = data?.albumOfTrack?.uri?.removePrefix("spotify:album:") ?: "",
-                title = data?.albumOfTrack?.name ?: "",
-                description = null,
-                thumbnails = data?.albumOfTrack?.coverArt?.sources?.map {
-                    Thumbnail(
-                        it.url, it.width ?: 0, it.height ?: 0
-                    )
-                }.orEmpty(),
-                albumType = when (data?.albumOfTrack?.type) {
-                    "SINGLE" -> MetadataAlbumType.Single
-                    "ALBUM" -> MetadataAlbumType.Album
-                    "COMPILATION" -> MetadataAlbumType.Collection
-                    else -> MetadataAlbumType.Album
-                },
-                artists = data?.albumOfTrack?.artists?.items?.map { artist ->
-                    MetadataArtist.Basic(
-                        id = artist.uri.removePrefix("spotify:artist:"),
-                        name = artist.profile?.name ?: "",
-                        thumbnails = emptyList(),
-                        externalUri = artist.uri,
-                    )
-                }.orEmpty(),
-                externalUri = data?.albumOfTrack?.uri,
-                releaseDate = null,
-                genres = emptyList(),
-                trackCount = 0,
-            ),
-            explicit = data?.contentRating?.label?.let { it != "NONE" } ?: false,
-            popularity = null,
-            isrcCode = null,
-            externalUri = data?.uri,
-            thumbnails = null,
+        val track = data ?: return buildMetadataTrack(
+            uri = "",
+            name = "",
+            duration = null,
+            trackNumber = null,
+            discNumber = null,
+            artists = null,
+            albumOfTrack = null,
+            contentRating = null,
+        )
+        val uri = track.uri.takeIf { it.isNotBlank() } ?: "spotify:track:${track.id.orEmpty()}"
+        return buildMetadataTrack(
+            uri = uri,
+            name = track.name,
+            duration = track.duration ?: track.trackDuration,
+            trackNumber = track.trackNumber,
+            discNumber = track.discNumber,
+            artists = track.artists ?: track.firstArtist,
+            albumOfTrack = track.albumOfTrack,
+            contentRating = track.contentRating,
         )
     }
 
